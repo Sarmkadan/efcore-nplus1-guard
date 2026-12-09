@@ -1,4 +1,6 @@
 using System;
+using System.Threading;
+using System.Threading.Tasks;
 using Xunit;
 
 namespace EfCoreNPlusOneGuard.Tests;
@@ -291,5 +293,73 @@ public class DuplicateQueryDetectorTests
         var duplicate = Assert.Single(duplicates);
         Assert.Equal(sql, duplicate.Sql);
         Assert.Equal(1, duplicate.Count);
+    }
+
+    [Fact]
+    public async Task RecordAsync_WithValidArguments_IncrementsCount()
+    {
+        var detector = new DuplicateQueryDetector(threshold: 1);
+
+        await detector.RecordAsync("SELECT 1", null);
+
+        var duplicates = await detector.GetDuplicatesAsync();
+        var group = Assert.Single(duplicates);
+        Assert.Equal(1, group.Count);
+    }
+
+    [Fact]
+    public async Task RecordAsync_WithCanceledToken_ThrowsOperationCanceledAndDoesNotRecord()
+    {
+        var detector = new DuplicateQueryDetector(threshold: 1);
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() => detector.RecordAsync("SELECT 1", null, cts.Token).AsTask());
+
+        Assert.Empty(await detector.GetDuplicatesAsync());
+    }
+
+    [Fact]
+    public async Task AnalyzeAsync_BelowThreshold_ReturnsNull()
+    {
+        var detector = new DuplicateQueryDetector(threshold: 3);
+
+        var result = await detector.AnalyzeAsync("SELECT 1", "p=1");
+
+        Assert.Null(result);
+    }
+
+    [Fact]
+    public async Task AnalyzeAsync_AtThreshold_ReturnsGroupWithCount()
+    {
+        var detector = new DuplicateQueryDetector(threshold: 2);
+
+        Assert.Null(await detector.AnalyzeAsync("SELECT 1", "p=1"));
+        var group = await detector.AnalyzeAsync("SELECT 1", "p=1");
+
+        Assert.NotNull(group);
+        Assert.Equal("SELECT 1", group.Sql);
+        Assert.Equal("p=1", group.Parameters);
+        Assert.Equal(2, group.Count);
+    }
+
+    [Fact]
+    public async Task AnalyzeAsync_WithCanceledToken_ThrowsOperationCanceled()
+    {
+        var detector = new DuplicateQueryDetector();
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() => detector.AnalyzeAsync("SELECT 1", null, cts.Token).AsTask());
+    }
+
+    [Fact]
+    public async Task GetDuplicatesAsync_WithCanceledToken_ThrowsOperationCanceled()
+    {
+        var detector = new DuplicateQueryDetector();
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() => detector.GetDuplicatesAsync(cts.Token));
     }
 }
