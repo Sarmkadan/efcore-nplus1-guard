@@ -2,6 +2,8 @@ using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Text.RegularExpressions;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace EfCoreNPlusOneGuard;
 
@@ -14,16 +16,19 @@ public sealed class QueryTracker
     private readonly TimeSpan _detectionWindow;
     private readonly int _threshold;
     private readonly NPlusOneGuardOptions _options;
+    private readonly ILogger _logger;
 
     /// <summary>
     /// Инициализирует новый экземпляр класса QueryTracker.
     /// </summary>
     /// <param name="options">Параметры детекции N+1.</param>
-    public QueryTracker(NPlusOneGuardOptions options)
+    /// <param name="logger">Optional logger for <c>QueryObserved</c>, <c>NPlus1Suspected</c> and <c>CallSiteWhitelisted</c> events. Defaults to a null logger.</param>
+    public QueryTracker(NPlusOneGuardOptions options, ILogger? logger = null)
     {
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _detectionWindow = options.DetectionWindow;
         _threshold = options.Threshold;
+        _logger = logger ?? NullLogger.Instance;
     }
 
     /// <summary>
@@ -50,6 +55,8 @@ public sealed class QueryTracker
             (_, existing) => existing.Add(now)
         );
 
+        QueryTrackerLog.QueryObserved(_logger, fp.CommandTextHash, updatedTimestamps.Count);
+
         // Проверка на превышение порога
         if (updatedTimestamps.Count >= options.Threshold)
         {
@@ -58,10 +65,18 @@ public sealed class QueryTracker
             if (whitelist is not null)
             {
                 if (whitelist.IsFingerprintWhitelisted(fp.CommandTextHash))
+                {
+                    QueryTrackerLog.CallSiteWhitelisted(_logger, null, fp.CommandTextHash);
                     return null;
+                }
 
                 if (whitelist.IsWhitelisted(Environment.StackTrace))
+                {
+                    QueryTrackerLog.CallSiteWhitelisted(
+                        _logger, _logger.IsEnabled(LogLevel.Debug) ? ExtractCallSite(options.MaxStackFrames) : null,
+                        fp.CommandTextHash);
                     return null;
+                }
             }
 
             // Determine severity based on configurable thresholds
@@ -89,6 +104,13 @@ public sealed class QueryTracker
 
             // Capture call site if enabled
             incident.CallSite = ExtractCallSite(_options.MaxStackFrames);
+
+            if (options.LogOnDetection)
+            {
+                var elapsedMs = (now - updatedTimestamps[0]).TotalMilliseconds;
+                QueryTrackerLog.NPlus1Suspected(
+                    _logger, incident.CallSite, incident.Count, elapsedMs, incident.Severity, incident.SqlQuery);
+            }
 
             return incident;
         }

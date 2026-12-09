@@ -46,8 +46,8 @@ public sealed class NPlusOneGuardInterceptor : DbCommandInterceptor
     {
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _onDetected = onDetected;
-        _tracker = new QueryTracker(options);
         _logger = logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger<NPlusOneGuardInterceptor>.Instance;
+        _tracker = new QueryTracker(options, _logger);
 
         // Log diagnostics for stale whitelist entries at startup
         if (_options.CallSiteWhitelist is { } whitelist)
@@ -164,15 +164,7 @@ public sealed class NPlusOneGuardInterceptor : DbCommandInterceptor
 
     private void HandleDetection(NPlusOneIncident incident)
     {
-        if (_options.LogOnDetection)
-        {
-            _logger.LogWarning(
-                "N+1 query pattern detected. NormalizedSql: {NormalizedSql}, ExecutionCount: {ExecutionCount}, Severity: {Severity}",
-                incident.SqlQuery,
-                incident.Count,
-                incident.Severity);
-        }
-
+        // The N+1 warning itself is logged by QueryTracker (NPlus1Suspected) when LogOnDetection is set.
         _onDetected?.Invoke(incident);
     }
 
