@@ -39,6 +39,7 @@ public static class CallSiteWhitelistJsonExtensions
     /// <returns>The deserialized whitelist.</returns>
     /// <exception cref="ArgumentException">Thrown when <paramref name="json"/> is null or empty.</exception>
     /// <exception cref="JsonException">Thrown when JSON parsing fails.</exception>
+    /// <exception cref="WhitelistParseException">Thrown when an entry is malformed; see <see cref="WhitelistParseException.LineNumber"/>.</exception>
     public static CallSiteWhitelist? FromJson(string json)
     {
         ArgumentException.ThrowIfNullOrEmpty(json);
@@ -50,13 +51,18 @@ public static class CallSiteWhitelistJsonExtensions
     /// </summary>
     /// <param name="json">The JSON string to deserialize.</param>
     /// <param name="value">The deserialized whitelist if successful; otherwise null.</param>
-    /// <returns>True if successful; otherwise false.</returns>
+    /// <returns>True if successful; otherwise false. Malformed JSON and malformed entries both return false.</returns>
     public static bool TryFromJson(string json, out CallSiteWhitelist? value)
     {
         try
         {
             value = FromJson(json);
             return true;
+        }
+        catch (WhitelistParseException)
+        {
+            value = null;
+            return false;
         }
         catch (JsonException)
         {
@@ -85,51 +91,94 @@ internal sealed class CallSiteWhitelistConverter : JsonConverter<CallSiteWhiteli
     /// <param name="options">The serializer options.</param>
     /// <returns>The deserialized whitelist.</returns>
     /// <exception cref="JsonException">Thrown when JSON parsing fails or required properties are missing.</exception>
+    /// <remarks>
+    /// Entries are numbered from 1 in array order; that number is reported as
+    /// <see cref="WhitelistParseException.LineNumber"/> when an entry is malformed.
+    /// </remarks>
+    /// <exception cref="JsonException">Thrown when the JSON itself is syntactically invalid.</exception>
+    /// <exception cref="WhitelistParseException">Thrown when an entry is malformed (empty or whitespace value, missing or wrongly typed property, unknown type, or uncompilable pattern).</exception>
     public override CallSiteWhitelist? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
     {
         var whitelist = new CallSiteWhitelist();
-        using (var doc = JsonDocument.ParseValue(ref reader))
+        using var doc = JsonDocument.ParseValue(ref reader);
+
+        if (doc.RootElement.ValueKind != JsonValueKind.Array)
+            throw new WhitelistParseException("Whitelist JSON must be an array of entries.");
+
+        var entryNumber = 0;
+        foreach (var element in doc.RootElement.EnumerateArray())
         {
-            foreach (var element in doc.RootElement.EnumerateArray())
-            {
-                var type = element.GetProperty("type").GetString();
-                DateTimeOffset? expiresAtUtc = element.TryGetProperty("expiresAtUtc", out var exp) && exp.ValueKind != JsonValueKind.Null
-                    ? exp.GetDateTimeOffset()
-                    : null;
-
-                switch (type)
-                {
-                    case "exact":
-                        var typeName = element.GetProperty("typeName").GetString();
-                        if (typeName == null)
-                            throw new JsonException("Missing required property 'typeName' for exact entry.");
-
-                        var methodName = element.TryGetProperty("methodName", out var mn) ? mn.GetString() : null;
-                        whitelist.Add(typeName, methodName, expiresAtUtc);
-                        break;
-
-                    case "pattern":
-                        var pattern = element.GetProperty("pattern").GetString();
-                        if (pattern == null)
-                            throw new JsonException("Missing required property 'pattern' for pattern entry.");
-
-                        whitelist.AddPattern(pattern, expiresAtUtc);
-                        break;
-
-                    case "fingerprint":
-                        var fingerprintHash = element.GetProperty("fingerprintHash").GetString();
-                        if (fingerprintHash == null)
-                            throw new JsonException("Missing required property 'fingerprintHash' for fingerprint entry.");
-
-                        whitelist.AddFingerprint(fingerprintHash, expiresAtUtc);
-                        break;
-
-                    default:
-                        throw new JsonException($"Unknown entry type '{type}'. Expected 'exact', 'pattern', or 'fingerprint'.");
-                }
-            }
+            entryNumber++;
+            ReadEntry(whitelist, element, entryNumber);
         }
         return whitelist;
+    }
+
+    private static void ReadEntry(CallSiteWhitelist whitelist, JsonElement element, int entryNumber)
+    {
+        if (element.ValueKind != JsonValueKind.Object)
+            throw new WhitelistParseException("Entry must be a JSON object.", entryNumber);
+
+        var type = RequiredString(element, "type", entryNumber);
+        var expiresAtUtc = ReadExpiry(element, entryNumber);
+
+        switch (type)
+        {
+            case "exact":
+                var typeName = RequiredString(element, "typeName", entryNumber);
+                string? methodName = null;
+                if (element.TryGetProperty("methodName", out var mn) && mn.ValueKind != JsonValueKind.Null)
+                {
+                    methodName = mn.ValueKind == JsonValueKind.String
+                        ? mn.GetString()
+                        : throw new WhitelistParseException("Property 'methodName' must be a string.", entryNumber);
+                    if (string.IsNullOrWhiteSpace(methodName))
+                        throw new WhitelistParseException("Property 'methodName' is empty or whitespace.", entryNumber, methodName);
+                }
+                whitelist.Add(typeName, methodName, expiresAtUtc);
+                break;
+
+            case "pattern":
+                var pattern = RequiredString(element, "pattern", entryNumber);
+                if (!whitelist.TryAddPattern(pattern, out var patternError, expiresAtUtc))
+                    throw new WhitelistParseException(patternError!.Reason, entryNumber, pattern, patternError);
+                break;
+
+            case "fingerprint":
+                var fingerprintHash = RequiredString(element, "fingerprintHash", entryNumber);
+                whitelist.AddFingerprint(fingerprintHash, expiresAtUtc);
+                break;
+
+            default:
+                throw new WhitelistParseException(
+                    $"Unknown entry type '{type}'. Expected 'exact', 'pattern', or 'fingerprint'.", entryNumber, type);
+        }
+    }
+
+    private static string RequiredString(JsonElement element, string property, int entryNumber)
+    {
+        if (!element.TryGetProperty(property, out var value) || value.ValueKind == JsonValueKind.Null)
+            throw new WhitelistParseException($"Missing required property '{property}'.", entryNumber);
+
+        if (value.ValueKind != JsonValueKind.String)
+            throw new WhitelistParseException($"Property '{property}' must be a string.", entryNumber);
+
+        var text = value.GetString()!;
+        if (string.IsNullOrWhiteSpace(text))
+            throw new WhitelistParseException($"Property '{property}' is empty or whitespace.", entryNumber, text);
+
+        return text;
+    }
+
+    private static DateTimeOffset? ReadExpiry(JsonElement element, int entryNumber)
+    {
+        if (!element.TryGetProperty("expiresAtUtc", out var exp) || exp.ValueKind == JsonValueKind.Null)
+            return null;
+
+        if (exp.ValueKind != JsonValueKind.String || !exp.TryGetDateTimeOffset(out var expiry))
+            throw new WhitelistParseException("Property 'expiresAtUtc' must be a valid ISO 8601 date-time.", entryNumber);
+
+        return expiry;
     }
 
     /// <summary>

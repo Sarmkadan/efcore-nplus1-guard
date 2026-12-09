@@ -112,6 +112,11 @@ public sealed class CallSiteWhitelistFileProvider : IOptionsMonitor<CallSiteWhit
             // Malformed JSON mid-save; keep the previous value.
             return;
         }
+        catch (WhitelistParseException)
+        {
+            // Malformed entry mid-save; keep the previous value rather than crashing the timer thread.
+            return;
+        }
 
         lock (_reloadLock)
         {

@@ -57,7 +57,14 @@ _patternCache = patternCache ?? throw new ArgumentNullException(nameof(patternCa
             // Escape regex meta characters except '*', then replace '*' with '.*'
             var escaped = Regex.Escape(pattern).Replace(@"\*", ".*");
             // Cache the compiled regex to avoid recompiling the same pattern multiple times
-Regex = _patternCache.GetOrAdd(pattern, p => new Regex($"^{escaped}$", RegexOptions.Compiled));
+            try
+            {
+                Regex = _patternCache.GetOrAdd(pattern, p => new Regex($"^{escaped}$", RegexOptions.Compiled));
+            }
+            catch (RegexParseException ex)
+            {
+                throw new WhitelistParseException("Pattern cannot be compiled.", null, pattern, ex);
+            }
         }
 
         public override string Describe() => $"pattern:{Pattern}";
@@ -101,6 +108,82 @@ private readonly ConcurrentDictionary<string, Regex> _patternCache = new();
         ArgumentException.ThrowIfNullOrWhiteSpace(wildcardPattern);
 
         _entries.Add(new PatternEntry(wildcardPattern, _patternCache) { ExpiresAtUtc = expiresAtUtc });
+    }
+
+    /// <summary>
+    /// Attempts to add a wildcard pattern to the whitelist without throwing. Unlike
+    /// <see cref="AddPattern"/>, a malformed pattern (empty, whitespace-only, or not compilable)
+    /// is reported through <paramref name="error"/> and the whitelist is left unchanged.
+    /// </summary>
+    /// <param name="wildcardPattern">Pattern to match type names.</param>
+    /// <param name="error">The parse error if the pattern was rejected; otherwise null.</param>
+    /// <param name="expiresAtUtc">Optional UTC instant after which this entry stops matching.</param>
+    /// <returns>True if the pattern was added; otherwise false.</returns>
+    public bool TryAddPattern(string wildcardPattern, out WhitelistParseException? error, DateTimeOffset? expiresAtUtc = null)
+    {
+        if (string.IsNullOrWhiteSpace(wildcardPattern))
+        {
+            error = new WhitelistParseException("Pattern is empty or whitespace.", null, wildcardPattern);
+            return false;
+        }
+
+        try
+        {
+            AddPattern(wildcardPattern, expiresAtUtc);
+            error = null;
+            return true;
+        }
+        catch (WhitelistParseException ex)
+        {
+            error = ex;
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Attempts to parse a whitelist from its JSON configuration representation without throwing.
+    /// Malformed JSON and malformed entries (empty values, missing properties, unknown entry types,
+    /// patterns that cannot be compiled) both yield <see langword="false"/>; the reason is returned in
+    /// <paramref name="error"/>, and <see cref="WhitelistParseException.LineNumber"/> identifies the
+    /// 1-based position of the offending entry when it is known.
+    /// </summary>
+    /// <param name="json">The JSON array of whitelist entries.</param>
+    /// <param name="whitelist">The parsed whitelist if successful; otherwise null.</param>
+    /// <param name="error">The parse error if parsing failed; otherwise null.</param>
+    /// <returns>True if the whitelist was parsed; otherwise false.</returns>
+    public static bool TryParse(string json, out CallSiteWhitelist? whitelist, out WhitelistParseException? error)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            whitelist = null;
+            error = new WhitelistParseException("Whitelist JSON is empty or whitespace.");
+            return false;
+        }
+
+        try
+        {
+            whitelist = CallSiteWhitelistJsonExtensions.FromJson(json);
+            if (whitelist is null)
+            {
+                error = new WhitelistParseException("Whitelist JSON must be an array of entries, not null.");
+                return false;
+            }
+
+            error = null;
+            return true;
+        }
+        catch (WhitelistParseException ex)
+        {
+            whitelist = null;
+            error = ex;
+            return false;
+        }
+        catch (System.Text.Json.JsonException ex)
+        {
+            whitelist = null;
+            error = new WhitelistParseException($"Invalid JSON: {ex.Message}", null, null, ex);
+            return false;
+        }
     }
 
     /// <summary>
