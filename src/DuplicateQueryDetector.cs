@@ -1,6 +1,6 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
+using System.Runtime.InteropServices;
 
 namespace EfCoreNPlusOneGuard;
 
@@ -47,15 +47,9 @@ public class DuplicateQueryDetector
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sql);
 
-        var key = (sql, parameters);
-        if (_queryCounts.TryGetValue(key, out int count))
-        {
-            _queryCounts[key] = count + 1;
-        }
-        else
-        {
-            _queryCounts[key] = 1;
-        }
+        // Single hash lookup: returns a reference to the existing slot or to a newly added zeroed slot.
+        ref int count = ref CollectionsMarshal.GetValueRefOrAddDefault(_queryCounts, (sql, parameters), out _);
+        count++;
     }
 
     /// <summary>
@@ -64,15 +58,20 @@ public class DuplicateQueryDetector
     /// <returns>A list of duplicate query groups.</returns>
     public IReadOnlyList<DuplicateQueryGroup> GetDuplicates()
     {
-        return _queryCounts
-            .Where(kvp => kvp.Value >= _threshold)
-            .Select(kvp => new DuplicateQueryGroup
+        var result = new List<DuplicateQueryGroup>();
+        foreach (var kvp in _queryCounts)
+        {
+            if (kvp.Value >= _threshold)
             {
-                Sql = kvp.Key.sql,
-                Parameters = kvp.Key.parameters,
-                Count = kvp.Value
-            })
-            .ToList();
+                result.Add(new DuplicateQueryGroup
+                {
+                    Sql = kvp.Key.sql,
+                    Parameters = kvp.Key.parameters,
+                    Count = kvp.Value
+                });
+            }
+        }
+        return result;
     }
 
     /// <summary>
