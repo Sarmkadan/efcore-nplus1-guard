@@ -1,4 +1,5 @@
 using System;
+using System.Text;
 using Xunit;
 
 namespace EfCoreNPlusOneGuard.Tests;
@@ -954,5 +955,83 @@ public class QueryFingerprintTests
         // Assert
         Assert.Equal(expectedNormalized, fp.NormalizedSql);
         Assert.Equal(64, fp.CommandTextHash.Length); // SHA256 hash is 64 characters
+    }
+
+    /// <summary>
+    /// Verifies that long queries with different heads but an identical 8KB tail produce different hashes.
+    /// </summary>
+    [Fact]
+    public void Create_WithLongQueriesDifferentPrefixesSameSuffix_ProducesDifferentHashes()
+    {
+        // Arrange - two 10KB queries: different 2KB prefixes, identical 8KB suffix
+        var suffix = Repeat("order by id ", 8192);
+        var sql1 = Repeat("alpha ", 2048) + suffix;
+        var sql2 = Repeat("bravo ", 2048) + suffix;
+        var callSite = "UserRepository.GetLongQuery";
+
+        // Act
+        var fp1 = QueryFingerprint.Create(sql1, callSite);
+        var fp2 = QueryFingerprint.Create(sql2, callSite);
+
+        // Assert
+        Assert.Equal(10240, sql1.Length);
+        Assert.Equal(10240, sql2.Length);
+        Assert.NotEqual(fp1.CommandTextHash, fp2.CommandTextHash);
+        Assert.NotEqual(fp1, fp2);
+    }
+
+    /// <summary>
+    /// Verifies that the same long query produces the same hash and normalized SQL on every call.
+    /// </summary>
+    [Fact]
+    public void Create_WithSameLongQuery_ProducesStableHash()
+    {
+        // Arrange - a query well above the display limit, with literals and parameters
+        var sql = Repeat("select a from t where b = 'x' and c = @p0 ", 250);
+        var callSite = "UserRepository.GetLongQuery";
+
+        // Act
+        var fp1 = QueryFingerprint.Create(sql, callSite);
+        var fp2 = QueryFingerprint.Create(new string(sql.AsSpan()), callSite);
+
+        // Assert
+        Assert.Equal(64, fp1.CommandTextHash.Length);
+        Assert.Equal(fp1.CommandTextHash, fp2.CommandTextHash);
+        Assert.Equal(fp1.NormalizedSql, fp2.NormalizedSql);
+        Assert.Equal(fp1, fp2);
+    }
+
+    /// <summary>
+    /// Verifies that NormalizedSql of a very long query is bounded, keeps the head, and ends with the truncation marker.
+    /// </summary>
+    [Fact]
+    public void Create_WithVeryLongSql_KeepsBoundedHeadInNormalizedSql()
+    {
+        // Arrange - roughly 2MB of SQL
+        var sql = "SELECT " + Repeat("col_name, ", 200_000) + "FROM t";
+        var callSite = "UserRepository.GetLongQuery";
+
+        // Act
+        var fp = QueryFingerprint.Create(sql, callSite);
+
+        // Assert
+        Assert.Equal(8192, fp.NormalizedSql.Length);
+        Assert.StartsWith("select col_name, col_name, ", fp.NormalizedSql);
+        Assert.EndsWith("...", fp.NormalizedSql);
+        Assert.Equal(64, fp.CommandTextHash.Length);
+    }
+
+    /// <summary>
+    /// Returns a string of exactly <paramref name="length"/> characters made by repeating <paramref name="unit"/>.
+    /// </summary>
+    private static string Repeat(string unit, int length)
+    {
+        var sb = new StringBuilder(length + unit.Length);
+        while (sb.Length < length)
+        {
+            sb.Append(unit);
+        }
+
+        return sb.ToString(0, length);
     }
 }

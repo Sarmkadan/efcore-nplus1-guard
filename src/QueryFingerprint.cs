@@ -13,12 +13,24 @@ namespace EfCoreNPlusOneGuard;
 public sealed class QueryFingerprint : IEquatable<QueryFingerprint>
 {
     /// <summary>
+    /// Maximum length of <see cref="NormalizedSql"/>, including the truncation marker.
+    /// </summary>
+    private const int MaxNormalizedSqlLength = 8192;
+
+    /// <summary>
+    /// Appended to <see cref="NormalizedSql"/> when the normalized text was cut to fit.
+    /// </summary>
+    private const string TruncationMarker = "...";
+
+    /// <summary>
     /// SHA256 hash of the normalized SQL.
     /// </summary>
     public string CommandTextHash { get; }
 
     /// <summary>
     /// Normalized SQL string (literals/parameters removed, whitespace collapsed, lower‑cased).
+    /// Longer than 8192 characters, only the first 8189 are kept followed by "...";
+    /// <see cref="CommandTextHash"/> still covers the full normalized text.
     /// </summary>
     public string NormalizedSql { get; }
 
@@ -50,33 +62,17 @@ private QueryFingerprint(string commandTextHash, string normalizedSql, string ca
         ArgumentNullException.ThrowIfNull(commandText);
         ArgumentNullException.ThrowIfNull(callSite);
 
-// Apply length limits to prevent excessive memory allocation and DoS via unbounded strings
-commandText = TruncateSql(commandText);
+// Apply length limit to the call site to prevent excessive memory allocation and DoS via unbounded strings
 callSite = TruncateCallSite(callSite);
 
-        var normalized = NormalizeSql(commandText);
-        var hash = ComputeSha256Hash(normalized);
+        // The hash covers the full normalized SQL (streamed, never truncated); only the stored
+        // NormalizedSql display string is bounded.
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var normalized = NormalizeSql(commandText.AsSpan(), hash);
+        var hashHex = Convert.ToHexStringLower(hash.GetHashAndReset());
 
-        return new QueryFingerprint(hash, normalized, callSite);
+        return new QueryFingerprint(hashHex, normalized, callSite);
     }
-
-/// <summary>
-/// Truncates SQL command text to prevent excessive memory allocation during normalization.
-/// </summary>
-/// <param name="sql">The SQL command text to truncate.</param>
-/// <returns>The truncated SQL command text, or the original if within limits.</returns>
-private static string TruncateSql(string sql)
-{
-    const int maxLength = 8192; // 8KB
-    if (sql.Length <= maxLength)
-    {
-        return sql;
-    }
-    
-    // Truncate to maxLength, preserving the end of the query which typically contains
-    // the most relevant information (WHERE clause, ORDER BY, etc.)
-    return sql.Substring(sql.Length - maxLength);
-}
 
 /// <summary>
 /// Truncates call site information to prevent excessive memory allocation.
@@ -100,13 +96,16 @@ private static string TruncateCallSite(string callSite)
     /// Normalizes SQL by removing literals/parameters, collapsing whitespace, and converting to lower case.
     /// Performs a single, allocation-conscious pass over the input span instead of chaining several
     /// <see cref="Regex"/> replacements (which each allocate an intermediate string and pay regex
-    /// engine overhead), keeping this on the per-query hot path cheap.
+    /// engine overhead), keeping this on the per-query hot path cheap. Every normalized character is
+    /// streamed into <paramref name="hash"/> and into a bounded display buffer, so the full normalized
+    /// text is never materialized.
     /// </summary>
-    private static string NormalizeSql(string sql)
+    /// <param name="span">The raw SQL command text.</param>
+    /// <param name="hash">Receives the UTF-8 bytes of the complete normalized SQL.</param>
+    /// <returns>The normalized SQL, cut to at most <see cref="MaxNormalizedSqlLength"/> characters (head kept, "..." appended when cut).</returns>
+    private static string NormalizeSql(ReadOnlySpan<char> span, IncrementalHash hash)
     {
-        ReadOnlySpan<char> span = sql.AsSpan();
-        var sb = new StringBuilder(span.Length);
-        var lastAppendedWasSpace = true; // suppress leading whitespace
+        var writer = new NormalizedSqlWriter(hash, span.Length);
 
         for (var i = 0; i < span.Length; i++)
         {
@@ -123,15 +122,13 @@ private static string TruncateCallSite(string callSite)
 
                 if (j < span.Length)
                 {
-                    sb.Append('?');
-                    lastAppendedWasSpace = false;
+                    writer.Write('?');
                     i = j;
                     continue;
                 }
 
-                // No closing quote found; fall through and copy the character verbatim.
-                sb.Append(c);
-                lastAppendedWasSpace = false;
+                // No closing quote found; copy the character verbatim.
+                writer.Write(c);
                 continue;
             }
 
@@ -143,8 +140,7 @@ private static string TruncateCallSite(string callSite)
                     j++;
                 }
 
-                sb.Append('?');
-                lastAppendedWasSpace = false;
+                writer.Write('?');
                 i = j - 1;
                 continue;
             }
@@ -157,8 +153,7 @@ private static string TruncateCallSite(string callSite)
                     j++;
                 }
 
-                sb.Append('?');
-                lastAppendedWasSpace = false;
+                writer.Write('?');
                 i = j - 1;
                 continue;
             }
@@ -171,34 +166,108 @@ private static string TruncateCallSite(string callSite)
                     j++;
                 }
 
-                sb.Append('?');
-                lastAppendedWasSpace = false;
+                writer.Write('?');
                 i = j - 1;
                 continue;
             }
 
             if (char.IsWhiteSpace(c))
             {
-                if (!lastAppendedWasSpace)
-                {
-                    sb.Append(' ');
-                    lastAppendedWasSpace = true;
-                }
-
+                writer.MarkSpace();
                 continue;
             }
 
-            sb.Append(char.ToLowerInvariant(c));
-            lastAppendedWasSpace = false;
+            writer.Write(char.ToLowerInvariant(c));
         }
 
-        // Trim a single trailing collapsed space, if any.
-        if (sb.Length > 0 && sb[sb.Length - 1] == ' ')
+        return writer.Complete();
+    }
+
+    /// <summary>
+    /// Receives normalized SQL characters one at a time. Characters are UTF-8 encoded in fixed-size
+    /// chunks and fed to the <see cref="IncrementalHash"/>, while only the first
+    /// <see cref="MaxNormalizedSqlLength"/> characters are kept for display. Memory use is constant
+    /// regardless of input length.
+    /// </summary>
+    private sealed class NormalizedSqlWriter
+    {
+        private const int ChunkSize = 512;
+
+        private readonly IncrementalHash _hash;
+        private readonly Encoder _encoder = Encoding.UTF8.GetEncoder();
+        private readonly char[] _chunk = new char[ChunkSize];
+        private readonly byte[] _bytes = new byte[Encoding.UTF8.GetMaxByteCount(ChunkSize + 1)];
+        private readonly StringBuilder _display;
+        private int _chunkLength;
+        private bool _pendingSpace;
+        private bool _emittedAny;
+        private bool _overflowed;
+
+        public NormalizedSqlWriter(IncrementalHash hash, int inputLength)
         {
-            sb.Length--;
+            _hash = hash;
+            _display = new StringBuilder(Math.Min(inputLength, MaxNormalizedSqlLength));
         }
 
-        return sb.ToString();
+        /// <summary>
+        /// Emits a normalized character, first emitting a deferred separator space if one is pending.
+        /// </summary>
+        public void Write(char c)
+        {
+            if (_pendingSpace)
+            {
+                Put(' ');
+                _pendingSpace = false;
+            }
+
+            Put(c);
+        }
+
+        /// <summary>
+        /// Records a whitespace run. It becomes a single space only if more content follows, so
+        /// leading and trailing whitespace is dropped.
+        /// </summary>
+        public void MarkSpace()
+        {
+            _pendingSpace = _emittedAny;
+        }
+
+        /// <summary>
+        /// Flushes the hash input and returns the display string.
+        /// </summary>
+        /// <returns>The display string, cut and marked with "..." when the normalized text exceeded the limit.</returns>
+        public string Complete()
+        {
+            Flush(flushEncoder: true);
+            return _overflowed ? _display.Append(TruncationMarker).ToString() : _display.ToString();
+        }
+
+        private void Put(char c)
+        {
+            _emittedAny = true;
+
+            if (_display.Length < MaxNormalizedSqlLength - TruncationMarker.Length)
+            {
+                _display.Append(c);
+            }
+            else
+            {
+                _overflowed = true;
+            }
+
+            _chunk[_chunkLength++] = c;
+            if (_chunkLength == ChunkSize)
+            {
+                Flush(flushEncoder: false);
+            }
+        }
+
+        private void Flush(bool flushEncoder)
+        {
+            var byteCount = _encoder.GetBytes(_chunk.AsSpan(0, _chunkLength), _bytes.AsSpan(), flushEncoder);
+            _hash.AppendData(_bytes, 0, byteCount);
+            _chunkLength = 0;
+        }
     }
 
     /// <summary>
@@ -208,26 +277,6 @@ private static string TruncateCallSite(string callSite)
     /// <param name="c">The character to test.</param>
     /// <returns><see langword="true"/> if the character is a word character; otherwise <see langword="false"/>.</returns>
     private static bool IsWordChar(char c) => char.IsLetterOrDigit(c) || c == '_';
-
-    /// <summary>
-    /// Computes the SHA256 hash of the given input string.
-    /// Uses <see cref="SHA256.HashData(ReadOnlySpan{byte})"/> and <see cref="Convert.ToHexStringLower(ReadOnlySpan{byte})"/>
-    /// to avoid the disposable hash algorithm instance and the manual hex-encoding loop, minimizing
-    /// allocations on the per-query hot path.
-    /// </summary>
-    private static string ComputeSha256Hash(string input)
-    {
-        ReadOnlySpan<char> inputSpan = input.AsSpan();
-        var byteCount = Encoding.UTF8.GetByteCount(inputSpan);
-
-        Span<byte> bytes = byteCount <= 512 ? stackalloc byte[byteCount] : new byte[byteCount];
-        Encoding.UTF8.GetBytes(inputSpan, bytes);
-
-        Span<byte> hashBytes = stackalloc byte[SHA256.HashSizeInBytes];
-        SHA256.HashData(bytes, hashBytes);
-
-        return Convert.ToHexStringLower(hashBytes);
-    }
 
     /// <summary>
     /// Strips compiler-generated frames from the call site string.
