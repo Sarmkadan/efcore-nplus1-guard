@@ -1,4 +1,6 @@
 using System;
+using System.Linq;
+using System.Threading.Tasks;
 using EfCoreNPlusOneGuard;
 using Xunit;
 
@@ -184,5 +186,48 @@ at System.Threading.Tasks.Task.<>c.b__100_0()";
         wl.Add("Type2", "Method");
         wl.AddPattern("Pattern*");
         Assert.Equal(3, wl.Count);
+    }
+
+    [Fact] public async Task IsWhitelisted_WhileEntriesAreAddedConcurrently_DoesNotThrow()
+    {
+        var wl = new CallSiteWhitelist();
+        wl.Add("Seed.Type");
+        const string trace = "at Other.Namespace.Service.Run (at file.cs:1)";
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(1);
+
+        var readers = Enumerable.Range(0, 4)
+            .Select(_ => Task.Run(() =>
+            {
+                while (DateTimeOffset.UtcNow < deadline)
+                    Assert.False(wl.IsWhitelisted(trace));
+            }))
+            .ToArray();
+
+        var writer = Task.Run(() =>
+        {
+            for (var i = 0; DateTimeOffset.UtcNow < deadline; i++)
+            {
+                if (i % 2 == 0)
+                    wl.Add($"Generated.Type{i}");
+                else
+                    wl.AddFingerprint($"hash{i}");
+            }
+        });
+
+        // Task.WhenAll rethrows any InvalidOperationException raised by a reader or the writer.
+        await Task.WhenAll(readers.Append(writer));
+
+        Assert.True(wl.Count > 1);
+    }
+
+    [Fact] public async Task GetNeverMatchedEntries_EntryMatchedOnAnotherThread_IsNotReportedStale()
+    {
+        var wl = new CallSiteWhitelist();
+        wl.Add("EfCoreNPlusOneGuard.Services.MyService", "GetData");
+
+        var matched = await Task.Run(() => wl.IsWhitelisted("at EfCoreNPlusOneGuard.Services.MyService.GetData (at C:/file.cs:10)"));
+
+        Assert.True(matched);
+        Assert.Empty(wl.GetNeverMatchedEntries());
     }
 }

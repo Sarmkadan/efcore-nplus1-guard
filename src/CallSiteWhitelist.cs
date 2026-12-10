@@ -2,8 +2,10 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.Linq;
 using System.Text.RegularExpressions;
+using System.Threading;
 
 namespace EfCoreNPlusOneGuard;
 
@@ -21,7 +23,13 @@ public sealed class CallSiteWhitelist
         public DateTimeOffset? ExpiresAtUtc { get; init; }
 
         /// <summary>Whether this entry has ever produced a match via <see cref="IsWhitelisted"/> or <see cref="IsFingerprintWhitelisted"/>.</summary>
-        public bool Matched { get; set; }
+        public bool Matched
+        {
+            get => Volatile.Read(ref _matched);
+            set => Volatile.Write(ref _matched, value);
+        }
+
+        private bool _matched;
 
         public bool IsExpired(DateTimeOffset now) => ExpiresAtUtc is { } expiry && now >= expiry;
 
@@ -79,7 +87,12 @@ _patternCache = patternCache ?? throw new ArgumentNullException(nameof(patternCa
         public override string Describe() => $"fingerprint:{FingerprintHash}";
     }
 
-    private readonly List<Entry> _entries = new();
+    // Copy-on-write: writers publish a new list via ImmutableInterlocked, readers take a
+    // snapshot with Volatile.Read and never observe a collection being modified. An
+    // ImmutableList (a reference type) is used rather than ImmutableArray (a struct) so that
+    // Volatile/Interlocked apply, and so the reflection-based access in CallSiteWhitelistValidation
+    // and CallSiteWhitelistJsonExtensions can still treat the field as IList/IEnumerable.
+    private ImmutableList<Entry> _entries = ImmutableList<Entry>.Empty;
 private readonly ConcurrentDictionary<string, Regex> _patternCache = new();
 
     /// <summary>
@@ -93,7 +106,7 @@ private readonly ConcurrentDictionary<string, Regex> _patternCache = new();
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(typeName);
 
-        _entries.Add(new ExactEntry(typeName, methodName) { ExpiresAtUtc = expiresAtUtc });
+        AddEntry(new ExactEntry(typeName, methodName) { ExpiresAtUtc = expiresAtUtc });
     }
 
     /// <summary>
@@ -107,7 +120,7 @@ private readonly ConcurrentDictionary<string, Regex> _patternCache = new();
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(wildcardPattern);
 
-        _entries.Add(new PatternEntry(wildcardPattern, _patternCache) { ExpiresAtUtc = expiresAtUtc });
+        AddEntry(new PatternEntry(wildcardPattern, _patternCache) { ExpiresAtUtc = expiresAtUtc });
     }
 
     /// <summary>
@@ -198,8 +211,11 @@ private readonly ConcurrentDictionary<string, Regex> _patternCache = new();
     {
         ArgumentException.ThrowIfNullOrEmpty(fingerprintHash);
 
-        _entries.Add(new FingerprintEntry(fingerprintHash) { ExpiresAtUtc = expiresAtUtc });
+        AddEntry(new FingerprintEntry(fingerprintHash) { ExpiresAtUtc = expiresAtUtc });
     }
+
+    private void AddEntry(Entry entry) =>
+        ImmutableInterlocked.Update(ref _entries, static (list, e) => list.Add(e), entry);
 
     /// <summary>
     /// Determines whether any frame in the provided stack trace matches a non-expired
@@ -214,6 +230,7 @@ private readonly ConcurrentDictionary<string, Regex> _patternCache = new();
             return false;
 
         var now = DateTimeOffset.UtcNow;
+        var entries = Volatile.Read(ref _entries);
 
         foreach (var line in stackTrace.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
         {
@@ -240,7 +257,7 @@ private readonly ConcurrentDictionary<string, Regex> _patternCache = new();
             var typeName = fullMethod.Substring(0, lastDot);
             var methodName = fullMethod.Substring(lastDot + 1);
 
-            foreach (var entry in _entries)
+            foreach (var entry in entries)
             {
                 if (entry.IsExpired(now))
                     continue;
@@ -275,7 +292,7 @@ private readonly ConcurrentDictionary<string, Regex> _patternCache = new();
 
         var now = DateTimeOffset.UtcNow;
 
-        foreach (var entry in _entries)
+        foreach (var entry in Volatile.Read(ref _entries))
         {
             if (entry is FingerprintEntry fp && !fp.IsExpired(now) &&
                 string.Equals(fp.FingerprintHash, fingerprintHash, StringComparison.Ordinal))
@@ -295,7 +312,7 @@ private readonly ConcurrentDictionary<string, Regex> _patternCache = new();
     /// <param name="asOfUtc">The UTC instant to evaluate expiry against.</param>
     /// <returns>A read-only list of human-readable entry descriptions.</returns>
     public IReadOnlyList<string> GetExpiredEntries(DateTimeOffset asOfUtc) =>
-        _entries.Where(e => e.IsExpired(asOfUtc)).Select(e => e.Describe()).ToList();
+        Volatile.Read(ref _entries).Where(e => e.IsExpired(asOfUtc)).Select(e => e.Describe()).ToList();
 
     /// <summary>
     /// Returns descriptions of entries that have never produced a match since this
@@ -304,18 +321,18 @@ private readonly ConcurrentDictionary<string, Regex> _patternCache = new();
     /// </summary>
     /// <returns>A read-only list of human-readable entry descriptions.</returns>
     public IReadOnlyList<string> GetNeverMatchedEntries() =>
-        _entries.Where(e => !e.Matched).Select(e => e.Describe()).ToList();
+        Volatile.Read(ref _entries).Where(e => !e.Matched).Select(e => e.Describe()).ToList();
 
     /// <summary>
     /// Gets the number of entries in the whitelist.
     /// </summary>
-    public int Count => _entries.Count;
+    public int Count => Volatile.Read(ref _entries).Count;
 
     /// <summary>
     /// Clears all entries from the whitelist.
     /// </summary>
     public void Clear()
     {
-        _entries.Clear();
+        Interlocked.Exchange(ref _entries, ImmutableList<Entry>.Empty);
     }
 }
