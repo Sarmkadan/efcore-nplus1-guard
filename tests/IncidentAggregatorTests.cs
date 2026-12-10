@@ -843,4 +843,129 @@ public class IncidentAggregatorTests
         Assert.Equal(2, summary.TopOffenders.Count);
         Assert.IsAssignableFrom<IReadOnlyList<IncidentAggregator.TopOffender>>(summary.TopOffenders);
     }
+
+    /// <summary>
+    /// Tests that parallel Adds for a single fingerprint from 8 threads do not lose or corrupt incidents.
+    /// </summary>
+    [Fact]
+    public void Add_WithParallelAddsSameFingerprint_CountsAddUp()
+    {
+        // Arrange
+        var aggregator = new IncidentAggregator();
+        const string fingerprint = "SELECT * FROM Orders WHERE UserId = @p0";
+        const int threads = 8;
+        const int addsPerThread = 1000;
+
+        // Act
+        Parallel.For(0, threads, new ParallelOptions { MaxDegreeOfParallelism = threads }, _ =>
+        {
+            for (var j = 0; j < addsPerThread; j++)
+            {
+                aggregator.Add(CreateIncident(fingerprint));
+            }
+        });
+
+        // Assert
+        var counts = aggregator.CountsByFingerprint();
+        Assert.Single(counts);
+        Assert.Equal(threads * addsPerThread, counts[fingerprint]);
+        Assert.Equal(threads * addsPerThread, aggregator.All().Count);
+        Assert.Equal(threads * addsPerThread, aggregator.GetScanSummary().TotalQueries);
+    }
+
+    /// <summary>
+    /// Tests that parallel Adds spread over shared fingerprints from 8 threads keep every per-fingerprint count exact.
+    /// </summary>
+    [Fact]
+    public void Add_WithParallelAddsDifferentFingerprints_CountsAddUp()
+    {
+        // Arrange
+        var aggregator = new IncidentAggregator();
+        const int threads = 8;
+        const int addsPerThread = 1000;
+        const int distinctFingerprints = 10;
+
+        // Act
+        Parallel.For(0, threads, new ParallelOptions { MaxDegreeOfParallelism = threads }, _ =>
+        {
+            for (var j = 0; j < addsPerThread; j++)
+            {
+                aggregator.Add(CreateIncident($"SELECT * FROM Table{j % distinctFingerprints}"));
+            }
+        });
+
+        // Assert
+        var counts = aggregator.CountsByFingerprint();
+        var expectedPerFingerprint = threads * addsPerThread / distinctFingerprints;
+        Assert.Equal(distinctFingerprints, counts.Count);
+        foreach (var kvp in counts)
+        {
+            Assert.Equal(expectedPerFingerprint, kvp.Value);
+        }
+
+        Assert.Equal(threads * addsPerThread, aggregator.All().Count);
+        Assert.Equal(threads * addsPerThread, aggregator.GetScanSummary().TotalQueries);
+    }
+
+    /// <summary>
+    /// Tests that the tracked fingerprint count never exceeds maxTrackedFingerprints, including under parallel Adds.
+    /// </summary>
+    [Fact]
+    public void Add_WhenDistinctFingerprintsExceedCapacity_CountsByFingerprintNeverExceedsCapacity()
+    {
+        // Arrange
+        const int capacity = 10;
+        const int threads = 8;
+        const int addsPerThread = 1000;
+        var aggregator = new IncidentAggregator(maxTrackedFingerprints: capacity);
+
+        // Act
+        Parallel.For(0, threads, new ParallelOptions { MaxDegreeOfParallelism = threads }, t =>
+        {
+            for (var j = 0; j < addsPerThread; j++)
+            {
+                aggregator.Add(CreateIncident($"SELECT * FROM Table{t * addsPerThread + j}"));
+                Assert.InRange(aggregator.CountsByFingerprint().Count, 0, capacity);
+            }
+        });
+
+        // Assert
+        var counts = aggregator.CountsByFingerprint();
+        Assert.Equal(capacity, counts.Count);
+        Assert.Equal(capacity, aggregator.All().Count);
+        Assert.Equal(capacity, aggregator.GetScanSummary().TotalQueries);
+    }
+
+    /// <summary>
+    /// Tests that when capacity is exceeded, the least recently used fingerprint is evicted and the recently touched one is kept.
+    /// </summary>
+    [Fact]
+    public void Add_WhenCapacityExceeded_EvictsLeastRecentlyUsedFingerprint()
+    {
+        // Arrange
+        var aggregator = new IncidentAggregator(maxTrackedFingerprints: 2);
+
+        // Act
+        aggregator.Add(CreateIncident("A"));
+        aggregator.Add(CreateIncident("B"));
+        aggregator.Add(CreateIncident("A")); // A becomes the most recently used
+        aggregator.Add(CreateIncident("C")); // evicts B
+
+        // Assert
+        var counts = aggregator.CountsByFingerprint();
+        Assert.Equal(2, counts.Count);
+        Assert.Equal(2, counts["A"]);
+        Assert.Equal(1, counts["C"]);
+        Assert.False(counts.ContainsKey("B"));
+        Assert.Equal(3, aggregator.All().Count);
+    }
+
+    private static NPlusOneIncident CreateIncident(string sqlQuery) => new()
+    {
+        SqlQuery = sqlQuery,
+        Count = 1,
+        Severity = NPlusOneSeverity.Medium,
+        StackTrace = "at TestClass.TestMethod()",
+        CallSite = "TestClass.TestMethod"
+    };
 }

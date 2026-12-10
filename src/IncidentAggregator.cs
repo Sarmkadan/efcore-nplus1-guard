@@ -11,10 +11,16 @@ namespace EfCoreNPlusOneGuard;
 /// Collects N+1 incidents in-memory and groups them by fingerprint.
 /// Thread-safe implementation with bounded capacity and time-window filtering.
 /// </summary>
+/// <remarks>
+/// At most <c>maxTrackedFingerprints</c> fingerprints are tracked. When a new fingerprint arrives
+/// at capacity, the least recently used fingerprint is evicted together with all of its incidents,
+/// so <see cref="All"/>, <see cref="GetScanSummary"/> and <see cref="BuildSummaryText"/> only reflect
+/// the fingerprints currently tracked. A single fingerprint's incident list is not capped.
+/// </remarks>
 public sealed class IncidentAggregator
 {
+    // All fields below are read and written only while holding _lruLock.
     private readonly ConcurrentDictionary<string, List<NPlusOneIncident>> _incidentsByFingerprint = new();
-    private readonly System.Collections.Concurrent.ConcurrentBag<NPlusOneIncident> _allIncidents = [];
 
     // Tracks the most recent time a fingerprint was seen for LRU eviction.
     private readonly ConcurrentDictionary<string, DateTime> _lastSeenByFingerprint = new();
@@ -23,8 +29,9 @@ public sealed class IncidentAggregator
     private readonly int _maxTrackedFingerprints;
     private readonly TimeSpan? _timeWindow;
 
-    // LRU cache tracking
+    // LRU state: _lruList is ordered least -> most recently used; _lruNodes gives O(1) access to a fingerprint's node.
     private readonly LinkedList<string> _lruList = new();
+    private readonly Dictionary<string, LinkedListNode<string>> _lruNodes = new();
     private readonly object _lruLock = new();
 
     // Count of incidents that a reporter could not persist after exhausting its retries.
@@ -117,16 +124,19 @@ public sealed class IncidentAggregator
     /// <returns>A summary of the collected incidents.</returns>
     public Summary GetScanSummary(TimeSpan? timeWindow = null)
     {
-        var effectiveTimeWindow = timeWindow ?? _timeWindow;
-        var totalCount = _allIncidents.Count;
-        var uniqueCount = _incidentsByFingerprint.Count;
-        var offenders = GetTopOffenders(5, effectiveTimeWindow);
+        lock (_lruLock)
+        {
+            var effectiveTimeWindow = timeWindow ?? _timeWindow;
+            var totalCount = _incidentsByFingerprint.Values.Sum(list => list.Count);
+            var uniqueCount = _incidentsByFingerprint.Count;
+            var offenders = GetTopOffenders(5, effectiveTimeWindow);
 
-        return new Summary(
-            TotalQueries: totalCount,
-            UniqueFingerprints: uniqueCount,
-            TopOffenders: offenders
-        );
+            return new Summary(
+                TotalQueries: totalCount,
+                UniqueFingerprints: uniqueCount,
+                TopOffenders: offenders
+            );
+        }
     }
 
     /// <summary>
@@ -143,42 +153,37 @@ public sealed class IncidentAggregator
 
         lock (_lruLock)
         {
-            // Update LRU tracking
-            _lruList.Remove(fingerprint);
-            _lruList.AddLast(fingerprint);
-
-            // Evict if we've exceeded capacity
-            if (_incidentsByFingerprint.Count >= _maxTrackedFingerprints && _incidentsByFingerprint.TryGetValue(fingerprint, out _))
+            if (_lruNodes.TryGetValue(fingerprint, out var node))
             {
-                // Fingerprint already exists, no eviction needed
+                // Known fingerprint: move it to the most-recently-used end.
+                _lruList.Remove(node);
+                _lruList.AddLast(node);
             }
-            else if (_incidentsByFingerprint.Count >= _maxTrackedFingerprints)
+            else
             {
-                // Evict the least recently used fingerprint
-                var lruFingerprint = _lruList.First?.Value;
-                if (lruFingerprint != null && _incidentsByFingerprint.TryRemove(lruFingerprint, out var removedList))
+                // New fingerprint: make room first so the tracked count never exceeds capacity.
+                if (_lruNodes.Count >= _maxTrackedFingerprints)
                 {
-                    _lastSeenByFingerprint.TryRemove(lruFingerprint, out _);
+                    // Evict the least recently used fingerprint together with its incidents.
+                    var oldest = _lruList.First!;
                     _lruList.RemoveFirst();
+                    _lruNodes.Remove(oldest.Value);
+                    _incidentsByFingerprint.TryRemove(oldest.Value, out _);
+                    _lastSeenByFingerprint.TryRemove(oldest.Value, out _);
                 }
+
+                _lruNodes[fingerprint] = _lruList.AddLast(fingerprint);
             }
-        }
 
-        // Add to the global list
-        _allIncidents.Add(incident);
-
-        // Add to the fingerprint-specific list
-        var added = _incidentsByFingerprint.AddOrUpdate(
-            fingerprint,
-            [incident],
-            (_, existingList) =>
+            if (!_incidentsByFingerprint.TryGetValue(fingerprint, out var incidents))
             {
-                existingList.Add(incident);
-                return existingList;
-            });
+                incidents = new List<NPlusOneIncident>();
+                _incidentsByFingerprint[fingerprint] = incidents;
+            }
 
-        // Update the last-seen timestamp
-        _lastSeenByFingerprint[fingerprint] = now;
+            incidents.Add(incident);
+            _lastSeenByFingerprint[fingerprint] = now;
+        }
     }
 
     /// <summary>
@@ -187,22 +192,29 @@ public sealed class IncidentAggregator
     /// <returns>A read‑only dictionary mapping fingerprints to incident counts.</returns>
     public IReadOnlyDictionary<string, int> CountsByFingerprint()
     {
-        var result = new Dictionary<string, int>(_incidentsByFingerprint.Count);
-        foreach (var kvp in _incidentsByFingerprint)
+        lock (_lruLock)
         {
-            result[kvp.Key] = kvp.Value.Count;
-        }
+            var result = new Dictionary<string, int>(_incidentsByFingerprint.Count);
+            foreach (var kvp in _incidentsByFingerprint)
+            {
+                result[kvp.Key] = kvp.Value.Count;
+            }
 
-        return result;
+            return result;
+        }
     }
 
     /// <summary>
-    /// Gets all collected incidents.
+    /// Gets all collected incidents for the fingerprints currently tracked. Incidents of evicted
+    /// fingerprints are not included. Order is grouped by fingerprint, not by arrival time.
     /// </summary>
     /// <returns>A read‑only list of all incidents.</returns>
     public IReadOnlyList<NPlusOneIncident> All()
     {
-        return _allIncidents.ToList().AsReadOnly();
+        lock (_lruLock)
+        {
+            return _incidentsByFingerprint.Values.SelectMany(list => list).ToList().AsReadOnly();
+        }
     }
 
     /// <summary>
@@ -212,39 +224,42 @@ public sealed class IncidentAggregator
     /// <returns>A summary string.</returns>
     public string BuildSummaryText(TimeSpan? timeWindow = null)
     {
-        var effectiveTimeWindow = timeWindow ?? _timeWindow;
-
-        if (_allIncidents.Count == 0)
+        lock (_lruLock)
         {
-            return "No N+1 incidents detected.";
-        }
+            var effectiveTimeWindow = timeWindow ?? _timeWindow;
 
-        var totalCount = _allIncidents.Count;
-        var uniqueCount = _incidentsByFingerprint.Count;
-        var groupedCount = _incidentsByFingerprint
-            .Where(kvp => kvp.Value.Count > 1)
-            .Sum(kvp => kvp.Value.Count);
-
-        var builder = new StringBuilder();
-        builder.AppendLine($"N+1 Guard Summary ({DateTime.UtcNow:yyyy-MM-dd HH:mm:ss UTC})");
-        builder.AppendLine();
-        builder.AppendLine($"Total incidents: {totalCount}");
-        builder.AppendLine($"Unique query fingerprints: {uniqueCount}");
-        builder.AppendLine($"Total duplicate queries: {groupedCount}");
-        builder.AppendLine();
-
-        if (uniqueCount > 0)
-        {
-            builder.AppendLine("Top fingerprints by occurrence:");
-            foreach (var kvp in _incidentsByFingerprint
-                .OrderByDescending(kvp => kvp.Value.Count)
-                .Take(10))
+            var totalCount = _incidentsByFingerprint.Values.Sum(list => list.Count);
+            if (totalCount == 0)
             {
-                builder.AppendLine($" {kvp.Value.Count}x: {kvp.Key}");
+                return "No N+1 incidents detected.";
             }
-        }
 
-        return builder.ToString();
+            var uniqueCount = _incidentsByFingerprint.Count;
+            var groupedCount = _incidentsByFingerprint
+                .Where(kvp => kvp.Value.Count > 1)
+                .Sum(kvp => kvp.Value.Count);
+
+            var builder = new StringBuilder();
+            builder.AppendLine($"N+1 Guard Summary ({DateTime.UtcNow:yyyy-MM-dd HH:mm:ss UTC})");
+            builder.AppendLine();
+            builder.AppendLine($"Total incidents: {totalCount}");
+            builder.AppendLine($"Unique query fingerprints: {uniqueCount}");
+            builder.AppendLine($"Total duplicate queries: {groupedCount}");
+            builder.AppendLine();
+
+            if (uniqueCount > 0)
+            {
+                builder.AppendLine("Top fingerprints by occurrence:");
+                foreach (var kvp in _incidentsByFingerprint
+                    .OrderByDescending(kvp => kvp.Value.Count)
+                    .Take(10))
+                {
+                    builder.AppendLine($" {kvp.Value.Count}x: {kvp.Key}");
+                }
+            }
+
+            return builder.ToString();
+        }
     }
 
     /// <summary>
@@ -261,18 +276,21 @@ public sealed class IncidentAggregator
 
         var effectiveTimeWindow = timeWindow ?? _timeWindow;
 
-        var offenders = _incidentsByFingerprint
-            .Select(kvp => new TopOffender(
-                Fingerprint: kvp.Key,
-                Count: kvp.Value.Count,
-                LastSeen: _lastSeenByFingerprint.TryGetValue(kvp.Key, out var dt) ? dt : DateTime.MinValue))
-            .Where(o => !effectiveTimeWindow.HasValue || o.IsWithinTimeWindow(effectiveTimeWindow))
-            .OrderByDescending(o => o.Count)
-            .ThenByDescending(o => o.LastSeen)
-            .Take(n)
-            .ToList();
+        lock (_lruLock)
+        {
+            var offenders = _incidentsByFingerprint
+                .Select(kvp => new TopOffender(
+                    Fingerprint: kvp.Key,
+                    Count: kvp.Value.Count,
+                    LastSeen: _lastSeenByFingerprint.TryGetValue(kvp.Key, out var dt) ? dt : DateTime.MinValue))
+                .Where(o => !effectiveTimeWindow.HasValue || o.IsWithinTimeWindow(effectiveTimeWindow))
+                .OrderByDescending(o => o.Count)
+                .ThenByDescending(o => o.LastSeen)
+                .Take(n)
+                .ToList();
 
-        return offenders;
+            return offenders;
+        }
     }
 
     /// <summary>
@@ -283,8 +301,8 @@ public sealed class IncidentAggregator
         lock (_lruLock)
         {
             _incidentsByFingerprint.Clear();
-            _allIncidents.Clear();  // ConcurrentBag.Clear() is thread-safe
             _lastSeenByFingerprint.Clear();
+            _lruNodes.Clear();
             _lruList.Clear();
         }
     }
