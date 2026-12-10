@@ -340,7 +340,8 @@ public abstract class FileBasedIncidentReporter : IIncidentReporter, IDisposable
 			return;
 		}
 
-		_logger.LogWarning(
+		// Per-attempt detail is debug-level: user-visible warnings are rate-limited in LogFailureRateLimited.
+		_logger.LogDebug(
 			exception,
 			"Failed to write N+1 incident report file '{FilePath}' on attempt {Attempt}.",
 			_validatedFilePath,
@@ -364,19 +365,7 @@ public abstract class FileBasedIncidentReporter : IIncidentReporter, IDisposable
 	/// </exception>
 	private void HandleWriteFailure(Exception exception)
 	{
-		if (_aggregator is not null)
-		{
-			_aggregator.RecordDroppedIncident();
-
-			if (_logger is not null)
-			{
-				_logger.LogError(
-					exception,
-					"Dropped N+1 incident after exhausting write retries for '{FilePath}'. Total dropped incidents: {DroppedCount}.",
-					_validatedFilePath,
-					_aggregator.DroppedIncidents);
-			}
-		}
+		_aggregator?.RecordDroppedIncident();
 
 		switch (_failureMode)
 		{
@@ -419,8 +408,9 @@ public abstract class FileBasedIncidentReporter : IIncidentReporter, IDisposable
 
 		_logger.LogWarning(
 			exception,
-			"N+1 incident reporter failed to write to '{FilePath}' and is dropping incidents. Further failures are suppressed for {Interval}.",
+			"N+1 incident reporter failed to write to '{FilePath}' and is dropping incidents. Total dropped incidents: {DroppedCount}. Further failures are suppressed for {Interval}.",
 			_validatedFilePath,
+			_aggregator?.DroppedIncidents ?? 0,
 			_failureLogInterval);
 	}
 
