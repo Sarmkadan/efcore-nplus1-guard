@@ -33,10 +33,12 @@ public sealed class QueryTracker
 
     /// <summary>
     /// Регистрирует выполнение запроса и проверяет на наличие инцидента N+1.
-    /// Severity is <see cref="NPlusOneSeverity.Medium"/> when the repeat count reaches
-    /// <see cref="NPlusOneGuardOptions.MediumSeverityThreshold"/> and
-    /// <see cref="NPlusOneSeverity.Low"/> when it reaches
-    /// <see cref="NPlusOneGuardOptions.LowSeverityThreshold"/> or remains below that threshold.
+    /// Severity is <see cref="NPlusOneSeverity.High"/> when the repeat count reaches
+    /// <see cref="NPlusOneGuardOptions.MediumSeverityThreshold"/>,
+    /// <see cref="NPlusOneSeverity.Medium"/> when it reaches
+    /// <see cref="NPlusOneGuardOptions.LowSeverityThreshold"/> but stays below
+    /// <see cref="NPlusOneGuardOptions.MediumSeverityThreshold"/>, and
+    /// <see cref="NPlusOneSeverity.Low"/> otherwise.
     /// </summary>
     /// <param name="fp">Отпечаток запроса.</param>
     /// <param name="options">Параметры детекции N+1.</param>
@@ -83,11 +85,11 @@ public sealed class QueryTracker
             NPlusOneSeverity severity;
             if (updatedTimestamps.Count >= options.MediumSeverityThreshold)
             {
-                severity = NPlusOneSeverity.Medium;
+                severity = NPlusOneSeverity.High;
             }
             else if (updatedTimestamps.Count >= options.LowSeverityThreshold)
             {
-                severity = NPlusOneSeverity.Low;
+                severity = NPlusOneSeverity.Medium;
             }
             else
             {

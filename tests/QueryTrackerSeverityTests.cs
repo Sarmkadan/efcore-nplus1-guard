@@ -32,24 +32,46 @@ public class QueryTrackerSeverityTests
         Assert.Equal(fp.NormalizedSql, incident.SqlQuery);
     }
 
-    [Fact]
-    public void Record_SeverityChangesAtConfiguredBoundaries()
+    [Theory]
+    [InlineData(2, NPlusOneSeverity.Low)]
+    [InlineData(3, NPlusOneSeverity.Medium)]
+    [InlineData(4, NPlusOneSeverity.Medium)]
+    public void Record_CountAroundLowSeverityThreshold_ReturnsExpectedSeverity(int count, NPlusOneSeverity expected)
+    {
+        var severity = RecordAndGetLastSeverity(count, lowSeverityThreshold: 3, mediumSeverityThreshold: 5);
+
+        Assert.Equal(expected, severity);
+    }
+
+    [Theory]
+    [InlineData(4, NPlusOneSeverity.Medium)]
+    [InlineData(5, NPlusOneSeverity.High)]
+    [InlineData(6, NPlusOneSeverity.High)]
+    public void Record_CountAroundMediumSeverityThreshold_ReturnsExpectedSeverity(int count, NPlusOneSeverity expected)
+    {
+        var severity = RecordAndGetLastSeverity(count, lowSeverityThreshold: 3, mediumSeverityThreshold: 5);
+
+        Assert.Equal(expected, severity);
+    }
+
+    private static NPlusOneSeverity RecordAndGetLastSeverity(int count, int lowSeverityThreshold, int mediumSeverityThreshold)
     {
         var options = new NPlusOneGuardOptions
         {
             Threshold = 1,
-            LowSeverityThreshold = 3,
-            MediumSeverityThreshold = 5
+            LowSeverityThreshold = lowSeverityThreshold,
+            MediumSeverityThreshold = mediumSeverityThreshold
         };
         var tracker = new QueryTracker(options);
         var fp = QueryFingerprint.Create("SELECT * FROM Products", "Test");
 
-        // Current implementation has two levels (Low below MediumSeverityThreshold, Medium at or above it).
-        Assert.Equal(NPlusOneSeverity.Low, tracker.Record(fp, options)!.Severity);
-        Assert.Equal(NPlusOneSeverity.Low, tracker.Record(fp, options)!.Severity);
-        Assert.Equal(NPlusOneSeverity.Low, tracker.Record(fp, options)!.Severity);
-        Assert.Equal(NPlusOneSeverity.Low, tracker.Record(fp, options)!.Severity);
-        Assert.Equal(NPlusOneSeverity.Medium, tracker.Record(fp, options)!.Severity);
+        NPlusOneIncident? incident = null;
+        for (var i = 0; i < count; i++)
+        {
+            incident = tracker.Record(fp, options);
+        }
+
+        return incident!.Severity;
     }
 
     [Fact]
