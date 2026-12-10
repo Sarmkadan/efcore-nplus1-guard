@@ -48,8 +48,8 @@ public sealed class GitHubAnnotationReporter : IIncidentReporter
         // ::notice::{message} for notices
 
         var severity = "warning";
-        var file = "?";
-        var line = "1";
+        string? file = null;
+        string? line = null;
         var messageBuilder = new System.Text.StringBuilder();
 
         // Build the base message with incident details
@@ -83,7 +83,8 @@ public sealed class GitHubAnnotationReporter : IIncidentReporter
                     }
 
                     // Alternative format: "   at Namespace.Class.Method(File.cs:123)"
-                    var altMatch = System.Text.RegularExpressions.Regex.Match(frame, @"(.*?):(\d+)");
+                    // Anchored on the closing parenthesis so drive letters such as "C:\" are not mistaken for line numbers
+                    var altMatch = System.Text.RegularExpressions.Regex.Match(frame, @"\((.+?):(\d+)\)\s*$");
                     if (altMatch.Success)
                     {
                         file = altMatch.Groups[1].Value.Trim();
@@ -97,8 +98,8 @@ public sealed class GitHubAnnotationReporter : IIncidentReporter
         // If call site is available and enabled, use it for file/line
         if (_includeCallSite && !string.IsNullOrEmpty(incident.CallSite))
         {
-            // Call site format: "FilePath.cs:line 123"
-            var callSiteMatch = System.Text.RegularExpressions.Regex.Match(incident.CallSite, @"^(.*?):(\d+)");
+            // Call site format: "FilePath.cs:line 123" or "FilePath.cs:123"
+            var callSiteMatch = System.Text.RegularExpressions.Regex.Match(incident.CallSite, @"^(.+?):(?:line )?(\d+)$");
             if (callSiteMatch.Success)
             {
                 file = callSiteMatch.Groups[1].Value.Trim();
@@ -111,8 +112,19 @@ public sealed class GitHubAnnotationReporter : IIncidentReporter
             }
         }
 
-        // Build the annotation
-        return $"::{severity} file={EscapeGitHubAnnotation(file)},line={line}::{baseMessage}";
+        // Omit file/line properties entirely when no source location is known
+        var properties = new List<string>();
+        if (file != null)
+        {
+            properties.Add($"file={EscapeProperty(file)}");
+            if (line != null)
+            {
+                properties.Add($"line={line}");
+            }
+        }
+
+        var propertyText = properties.Count == 0 ? string.Empty : " " + string.Join(",", properties);
+        return $"::{severity}{propertyText}::{EscapeData(baseMessage)}";
     }
 
     private static string Truncate(string value, int maxLength)
@@ -125,14 +137,16 @@ public sealed class GitHubAnnotationReporter : IIncidentReporter
         return value.Length <= maxLength ? value : value.Substring(0, maxLength) + "...";
     }
 
-    private static string EscapeGitHubAnnotation(string input)
-    {
-        // Escape characters that have special meaning in GitHub Actions annotations
-        // GitHub Actions uses :: as delimiter, so we need to escape it
-        return input
-            .Replace("::", "﻿::")  // Use Unicode character to break the delimiter
-            .Replace("\r", "")
-            .Replace("\n", " ")
-            .Replace("\t", " ");
-    }
+    /// <summary>
+    /// Escapes message data per the GitHub Actions workflow-commands spec, so that
+    /// newlines in SQL cannot terminate the command and start a new one.
+    /// </summary>
+    private static string EscapeData(string value) =>
+        value.Replace("%", "%25").Replace("\r", "%0D").Replace("\n", "%0A");
+
+    /// <summary>
+    /// Escapes a property value (file, line) per the GitHub Actions workflow-commands spec.
+    /// </summary>
+    private static string EscapeProperty(string value) =>
+        EscapeData(value).Replace(":", "%3A").Replace(",", "%2C");
 }
