@@ -10,7 +10,7 @@ namespace EfCoreNPlusOneGuard;
 /// <summary>
 /// Потокобезопасный класс для хранения скользящего окна выполненных запросов.
 /// </summary>
-public sealed class QueryTracker
+public sealed partial class QueryTracker
 {
     private readonly ConcurrentDictionary<QueryFingerprint, ImmutableList<DateTimeOffset>> _queryTimestamps = new();
     private readonly TimeSpan _detectionWindow;
@@ -232,28 +232,22 @@ public sealed class QueryTracker
             return false;
         }
 
-        // Check for SQL comments containing nplus1:ignore
         // Supports both -- style comments (single line) and /* */ style comments (multi-line)
 
         // Remove string literals first to avoid false positives inside strings
-        var withoutStrings = Regex.Replace(commandText, @"'[^']*'", "''");
+        var withoutStrings = StringLiteralRegex().Replace(commandText, "''");
 
-        // Check for -- nplus1:ignore (case insensitive)
-        var singleLineMatch = Regex.Match(withoutStrings, @"--\s*nplus1:\s*ignore", RegexOptions.IgnoreCase);
-        if (singleLineMatch.Success)
-        {
-            return true;
-        }
-
-        // Check for /* nplus1:ignore */ (case insensitive)
-        var multiLineMatch = Regex.Match(withoutStrings, @"/\*[^*]*\*+(?:[^/*][^*]*\*+)*/*\s*nplus1:\s*ignore\s*\*/", RegexOptions.IgnoreCase);
-        if (multiLineMatch.Success)
-        {
-            return true;
-        }
-
-        return false;
+        return SingleLineIgnoreRegex().IsMatch(withoutStrings) || BlockIgnoreRegex().IsMatch(withoutStrings);
     }
+
+    [GeneratedRegex("'[^']*'")]
+    private static partial Regex StringLiteralRegex();
+
+    [GeneratedRegex(@"--\s*nplus1:\s*ignore", RegexOptions.IgnoreCase)]
+    private static partial Regex SingleLineIgnoreRegex();
+
+    [GeneratedRegex(@"/\*\s*nplus1:\s*ignore\s*\*/", RegexOptions.IgnoreCase)]
+    private static partial Regex BlockIgnoreRegex();
 
     private void CleanupOldRecords(DateTimeOffset now)
     {
@@ -301,12 +295,6 @@ public sealed class QueryTracker
         if (incident != null)
         {
             onDetected?.Invoke(incident);
-
-            if (_options.LogOnDetection)
-            {
-                Console.Error.WriteLine("[N+1 Guard] N+1 query pattern detected. Query executed " + incident.Count + " times.");
-                Console.Error.WriteLine("[N+1 Guard] SQL: " + commandText.Substring(0, Math.Min(100, commandText.Length)) + "...");
-            }
 
             if (_options.ThrowOnDetection)
             {
