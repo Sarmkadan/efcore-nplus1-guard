@@ -389,4 +389,26 @@ public class FileIncidentReporterTests : IDisposable
         var content = await File.ReadAllTextAsync(_testFilePath);
         Assert.Contains("Test query", content);
     }
+
+    [Fact]
+    public void Report_ThenReadImmediately_ContainsIncidentWithoutDelay()
+    {
+        // Arrange
+        var incident = new NPlusOneIncident
+        {
+            SqlQuery = "SELECT * FROM Orders WHERE CustomerId = 7",
+            Count = 4,
+            Severity = NPlusOneSeverity.Medium,
+            CallSite = "Test.Immediate"
+        };
+
+        _reporter = new FileIncidentReporter(_testFilePath);
+
+        // Act
+        _reporter.Report(incident);
+
+        // Assert: no delay, the write must already be complete when Report returns.
+        var content = File.ReadAllText(_testFilePath);
+        Assert.Contains("SELECT * FROM Orders WHERE CustomerId = 7", content);
+    }
 }

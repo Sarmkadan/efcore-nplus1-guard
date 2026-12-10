@@ -116,6 +116,20 @@ public class FileIncidentReporterFailureTests : IDisposable
     }
 
     [Fact]
+    public void Report_WithLockedFileInThrowMode_PropagatesIOExceptionToCaller()
+    {
+        // Arrange
+        LockFile();
+        var aggregator = new IncidentAggregator();
+        var options = new NPlusOneGuardOptions { ReporterFailureMode = ReporterFailureMode.Throw };
+        using var reporter = new FileIncidentReporter(_testFilePath, options: options, aggregator: aggregator);
+
+        // Act & Assert: the synchronous Report must surface the failure on the calling thread.
+        Assert.Throws<IOException>(() => reporter.Report(CreateIncident()));
+        Assert.Equal(1, aggregator.DroppedIncidents);
+    }
+
+    [Fact]
     public async Task ReportAsync_WithLockedFileInLogOnceMode_LogsWarningOnlyOncePerInterval()
     {
         // Arrange

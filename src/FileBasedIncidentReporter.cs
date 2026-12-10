@@ -151,17 +151,19 @@ public abstract class FileBasedIncidentReporter : IIncidentReporter, IDisposable
 	}
 
 	/// <summary>
-	/// Reports a single incident to the file.
+	/// Reports a single incident to the file. Blocks until the write has completed or been
+	/// handled according to <see cref="ReporterFailureMode"/>; exceptions are only propagated
+	/// in <see cref="ReporterFailureMode.Throw"/> mode.
 	/// </summary>
 	/// <param name="incident">The incident to report.</param>
-	public async void Report(NPlusOneIncident incident)
+	public void Report(NPlusOneIncident incident)
 	{
 		if (incident == null)
 		{
 			throw new ArgumentNullException(nameof(incident));
 		}
 
-		await ReportAsync(incident, CancellationToken.None).ConfigureAwait(false);
+		ReportAsync(incident, CancellationToken.None).GetAwaiter().GetResult();
 	}
 
 	/// <summary>

@@ -69,6 +69,25 @@ public class CsvIncidentReporterTests : IDisposable
     }
 
     [Fact]
+    public void Report_ThenReadImmediately_ContainsCsvLineWithoutDelay()
+    {
+        var incident = new NPlusOneIncident
+        {
+            SqlQuery = "SELECT * FROM Users WHERE Id = @p0",
+            Count = 5,
+            Severity = NPlusOneSeverity.Low,
+            CallSite = "UserRepository.Immediate"
+        };
+
+        _reporter.Report(incident);
+
+        // No delay: the row must already be on disk when Report returns.
+        var content = File.ReadAllText(_tempFilePath);
+        Assert.Contains(",5,Low,", content);
+        Assert.Contains("UserRepository.Immediate", content);
+    }
+
+    [Fact]
     public async Task ReportBatch_WithNullIncidents_ThrowsArgumentNullException()
     {
         await Assert.ThrowsAsync<ArgumentNullException>(() => _reporter.ReportBatchAsync(null!));
