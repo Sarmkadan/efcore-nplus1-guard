@@ -14,7 +14,7 @@ DbContext executes a query
         |
         v
 NPlusOneGuardInterceptor (DbCommandInterceptor)
-  ReaderExecuting / ReaderExecutingAsync
+  ReaderExecuting / ReaderExecutingAsync / ScalarExecuting(Async) / NonQueryExecuting(Async, opt-in)
         |  skip if CommandText matches an IgnoredQueryPatterns substring
         v
 QueryTracker.TrackExecution(commandText)
@@ -48,10 +48,11 @@ on incident:
   its own `QueryTracker`; state is therefore scoped to one `UseNPlusOneGuard` call, not
   global. If you register the guard on two contexts you get two independent trackers.
 
-- **`NPlusOneGuardInterceptor`** - a `DbCommandInterceptor` overriding only
-  `ReaderExecuting(Async)`. Inserts/updates/deletes go through `NonQueryExecuting`, which
-  is intentionally not intercepted: N+1 is a read problem, and tracking writes would just
-  add noise and overhead. The "async" tracking path is synchronous under the hood
+- **`NPlusOneGuardInterceptor`** - a `DbCommandInterceptor` overriding
+  `ReaderExecuting(Async)`, `ScalarExecuting(Async)` and `NonQueryExecuting(Async)`. All of them
+  feed one private `Track` method. Non-query commands (inserts/updates/deletes, `ExecuteSqlRaw`)
+  are tracked only when `NPlusOneGuardOptions.TrackNonQueryCommands` is set (default off), because
+  writes in a loop are often legitimate and would just add noise. The "async" tracking path is synchronous under the hood
   (returns `ValueTask.CompletedTask`) - tracking is an in-memory dictionary update, there
   is nothing to await, but the override must exist so async queries are seen at all.
 

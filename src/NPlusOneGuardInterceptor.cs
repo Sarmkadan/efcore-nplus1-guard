@@ -77,7 +77,7 @@ public sealed class NPlusOneGuardInterceptor : DbCommandInterceptor
             throw new ArgumentNullException(nameof(eventData));
         }
 
-        TrackQuery(command.CommandText);
+        Track(command.CommandText);
 
         return base.ReaderExecuting(command, eventData, result);
     }
@@ -106,37 +106,140 @@ public sealed class NPlusOneGuardInterceptor : DbCommandInterceptor
             throw new ArgumentNullException(nameof(eventData));
         }
 
-        await TrackQueryAsync(command.CommandText, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        Track(command.CommandText);
 
         return await base.ReaderExecutingAsync(command, eventData, result, cancellationToken).ConfigureAwait(false);
     }
 
-    private void TrackQuery(string commandText)
+    /// <summary>
+    /// Intercepts synchronous scalar execution (for example <c>Count()</c>, <c>Any()</c> or raw scalar queries).
+    /// </summary>
+    /// <param name="command">The database command.</param>
+    /// <param name="eventData">Event data.</param>
+    /// <param name="result">The interception result.</param>
+    /// <returns>The interception result.</returns>
+    public override InterceptionResult<object> ScalarExecuting(
+        DbCommand command,
+        CommandEventData eventData,
+        InterceptionResult<object> result)
     {
-        if (commandText == null)
+        if (command == null)
         {
-            throw new ArgumentNullException(nameof(commandText));
+            throw new ArgumentNullException(nameof(command));
         }
 
-        foreach (var pattern in _options.IgnoredQueryPatterns)
+        if (eventData == null)
         {
-            if (commandText.Contains(pattern, StringComparison.OrdinalIgnoreCase))
-            {
-                return;
-            }
+            throw new ArgumentNullException(nameof(eventData));
         }
 
-        _tracker.TrackExecution(commandText, HandleDetection);
+        Track(command.CommandText);
+
+        return base.ScalarExecuting(command, eventData, result);
     }
 
-    private async ValueTask TrackQueryAsync(string commandText, CancellationToken cancellationToken)
+    /// <summary>
+    /// Intercepts asynchronous scalar execution (for example <c>CountAsync()</c> or <c>AnyAsync()</c>).
+    /// </summary>
+    /// <param name="command">The database command.</param>
+    /// <param name="eventData">Event data.</param>
+    /// <param name="result">The interception result.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>The interception result.</returns>
+    public override async ValueTask<InterceptionResult<object>> ScalarExecutingAsync(
+        DbCommand command,
+        CommandEventData eventData,
+        InterceptionResult<object> result,
+        CancellationToken cancellationToken = default)
     {
-        if (commandText == null)
+        if (command == null)
         {
-            throw new ArgumentNullException(nameof(commandText));
+            throw new ArgumentNullException(nameof(command));
+        }
+
+        if (eventData == null)
+        {
+            throw new ArgumentNullException(nameof(eventData));
         }
 
         cancellationToken.ThrowIfCancellationRequested();
+        Track(command.CommandText);
+
+        return await base.ScalarExecutingAsync(command, eventData, result, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Intercepts synchronous non-query execution. Tracked only when
+    /// <see cref="NPlusOneGuardOptions.TrackNonQueryCommands"/> is <see langword="true"/>.
+    /// </summary>
+    /// <param name="command">The database command.</param>
+    /// <param name="eventData">Event data.</param>
+    /// <param name="result">The interception result.</param>
+    /// <returns>The interception result.</returns>
+    public override InterceptionResult<int> NonQueryExecuting(
+        DbCommand command,
+        CommandEventData eventData,
+        InterceptionResult<int> result)
+    {
+        if (command == null)
+        {
+            throw new ArgumentNullException(nameof(command));
+        }
+
+        if (eventData == null)
+        {
+            throw new ArgumentNullException(nameof(eventData));
+        }
+
+        if (_options.TrackNonQueryCommands)
+        {
+            Track(command.CommandText);
+        }
+
+        return base.NonQueryExecuting(command, eventData, result);
+    }
+
+    /// <summary>
+    /// Intercepts asynchronous non-query execution. Tracked only when
+    /// <see cref="NPlusOneGuardOptions.TrackNonQueryCommands"/> is <see langword="true"/>.
+    /// </summary>
+    /// <param name="command">The database command.</param>
+    /// <param name="eventData">Event data.</param>
+    /// <param name="result">The interception result.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>The interception result.</returns>
+    public override async ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
+        DbCommand command,
+        CommandEventData eventData,
+        InterceptionResult<int> result,
+        CancellationToken cancellationToken = default)
+    {
+        if (command == null)
+        {
+            throw new ArgumentNullException(nameof(command));
+        }
+
+        if (eventData == null)
+        {
+            throw new ArgumentNullException(nameof(eventData));
+        }
+
+        if (_options.TrackNonQueryCommands)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Track(command.CommandText);
+        }
+
+        return await base.NonQueryExecutingAsync(command, eventData, result, cancellationToken).ConfigureAwait(false);
+    }
+
+    private void Track(string commandText)
+    {
+        if (commandText == null)
+        {
+            throw new ArgumentNullException(nameof(commandText));
+        }
 
         foreach (var pattern in _options.IgnoredQueryPatterns)
         {

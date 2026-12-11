@@ -67,6 +67,18 @@ public class NPlusOneGuardOptions
     public List<string> IgnoredQueryPatterns { get; set; } = new List<string>();
 
     /// <summary>
+    /// Whether commands executed via <c>ExecuteNonQuery</c> (INSERT, UPDATE, DELETE, raw
+    /// <c>ExecuteSqlRaw</c> statements) are tracked for N+1 detection. Scalar and reader commands
+    /// are always tracked regardless of this setting.
+    /// </summary>
+    /// <remarks>
+    /// Enabling this can flag legitimate per-row writes in a loop (for example one UPDATE per entity)
+    /// as N+1, so it is off by default.
+    /// </remarks>
+    /// <value><c>true</c> to track non-query commands; otherwise, <c>false</c>. Default: false</value>
+    public bool TrackNonQueryCommands { get; set; } = false;
+
+    /// <summary>
     /// The repeat count at which severity becomes <c>Medium</c>.
     /// Incidents with a repeat count &lt; this value are considered <c>Low</c>.
     /// </summary>
