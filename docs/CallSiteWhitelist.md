@@ -14,7 +14,7 @@ Gets or sets the method name for exact matching. If non-null, `TypeName` must al
 Represents a combined exact match entry derived from `TypeName` and `MethodName`. Throws `InvalidOperationException` if accessed when either `TypeName` or `MethodName` is null.
 
 ### `public string Pattern`
-Gets or sets a wildcard pattern (e.g., `MyNamespace.MyType.*`) for whitelisting. Patterns are internally converted to regular expressions. Setting this property clears any existing `Regex` value.
+Gets or sets a wildcard pattern (e.g., `MyNamespace.MyType.*`) for whitelisting. Patterns are internally converted to regular expressions. A frame matches when the pattern matches either the type name or the type-qualified method name, so `MyNamespace.MyType.Load*` matches `MyNamespace.MyType.LoadAsync`. Setting this property clears any existing `Regex` value.
 
 ### `public Regex Regex`
 Gets the compiled regular expression used for whitelisting. This is derived from `Pattern` or set directly via `AddPattern`. Throws `InvalidOperationException` if accessed when no pattern or regex is defined.

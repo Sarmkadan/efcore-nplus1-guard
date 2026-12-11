@@ -4,6 +4,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Linq;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 
@@ -111,7 +112,10 @@ private readonly ConcurrentDictionary<string, Regex> _patternCache = new();
 
     /// <summary>
     /// Adds a wildcard pattern to the whitelist. Supports '*' as a wildcard, e.g.
-    /// <c>MyApp.Services.ReportService.*</c>.
+    /// <c>MyApp.Services.ReportService.*</c>. A frame matches when the pattern matches either the
+    /// type name (<c>MyApp.Services.ReportService</c>) or the type-qualified method name
+    /// (<c>MyApp.Services.ReportService.LoadAsync</c>), so <c>MyApp.Services.ReportService.Load*</c>
+    /// matches methods whose names start with "Load".
     /// </summary>
     /// <param name="wildcardPattern">Pattern to match type names.</param>
     /// <param name="expiresAtUtc">Optional UTC instant after which this entry stops matching.</param>
@@ -217,6 +221,80 @@ private readonly ConcurrentDictionary<string, Regex> _patternCache = new();
     private void AddEntry(Entry entry) =>
         ImmutableInterlocked.Update(ref _entries, static (list, e) => list.Add(e), entry);
 
+    private readonly record struct CallFrame(string TypeName, string MethodName);
+
+    private static readonly Regex AsyncStateMachineType = new(@"^<(?<method>[^>]+)>d__\d+$", RegexOptions.CultureInvariant);
+    private static readonly Regex LambdaMethod = new(@"^<(?<method>[^>]+)>[bg]__", RegexOptions.CultureInvariant);
+    private static readonly Regex GenericArity = new("`[0-9]+", RegexOptions.CultureInvariant);
+
+    // Parses "at Ns.Type.Method (...)" into a frame whose type is arity-free ("Ns.Type`1" -> "Ns.Type")
+    // and whose method is the user-written name: "Ns.Type.<LoadAsync>d__5.MoveNext" and
+    // "Ns.Type+<LoadAsync>d__5.MoveNext" both map to Ns.Type.LoadAsync, and "Ns.Type.<Main>b__0_0"
+    // maps to Ns.Type.Main. Generic argument lists such as "[T]" or "[System.String]" are removed before
+    // the last '.' is located. Lines that do not start with the English "at " prefix are not parsed.
+    private static bool TryParseFrame(string line, out CallFrame frame)
+    {
+        frame = default;
+
+        var trimmed = line.Trim();
+        if (!trimmed.StartsWith("at ", StringComparison.Ordinal))
+            return false;
+
+        var afterAt = trimmed.Substring(3).Trim();
+        var endIndex = afterAt.IndexOf('(');
+        if (endIndex < 0)
+            endIndex = afterAt.IndexOf(' ');
+        if (endIndex < 0)
+            endIndex = afterAt.Length;
+
+        var fullMethod = StripGenericArguments(afterAt.Substring(0, endIndex).Trim());
+
+        var lastDot = fullMethod.LastIndexOf('.');
+        if (lastDot < 0)
+            return false; // cannot parse
+
+        var typeName = GenericArity.Replace(fullMethod.Substring(0, lastDot), string.Empty);
+        var methodName = fullMethod.Substring(lastDot + 1);
+
+        var separator = typeName.LastIndexOfAny(new[] { '.', '+' });
+        if (separator >= 0)
+        {
+            var stateMachine = AsyncStateMachineType.Match(typeName.Substring(separator + 1));
+            if (stateMachine.Success)
+            {
+                frame = new CallFrame(typeName.Substring(0, separator), stateMachine.Groups["method"].Value);
+                return true;
+            }
+        }
+
+        var lambda = LambdaMethod.Match(methodName);
+        if (lambda.Success)
+            methodName = lambda.Groups["method"].Value;
+
+        frame = new CallFrame(typeName, methodName);
+        return true;
+    }
+
+    private static string StripGenericArguments(string name)
+    {
+        if (name.IndexOf('[') < 0)
+            return name;
+
+        var builder = new StringBuilder(name.Length);
+        var depth = 0;
+        foreach (var c in name)
+        {
+            if (c == '[')
+                depth++;
+            else if (c == ']')
+                depth = Math.Max(0, depth - 1);
+            else if (depth == 0)
+                builder.Append(c);
+        }
+
+        return builder.ToString();
+    }
+
     /// <summary>
     /// Determines whether any frame in the provided stack trace matches a non-expired
     /// exact or pattern whitelist entry. Matching entries are marked as matched for
@@ -234,28 +312,8 @@ private readonly ConcurrentDictionary<string, Regex> _patternCache = new();
 
         foreach (var line in stackTrace.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
         {
-            // Typical stack trace line: "at Namespace.Type.Method (at file:line)"
-            // Extract the part after "at " and before the first '(' or space.
-            var trimmed = line.Trim();
-            if (!trimmed.StartsWith("at "))
+            if (!TryParseFrame(line, out var frame))
                 continue;
-
-            var afterAt = trimmed.Substring(3).Trim();
-            var endIndex = afterAt.IndexOf('(');
-            if (endIndex < 0)
-                endIndex = afterAt.IndexOf(' ');
-            if (endIndex < 0)
-                endIndex = afterAt.Length;
-
-            var fullMethod = afterAt.Substring(0, endIndex).Trim();
-
-            // Split into type and method
-            var lastDot = fullMethod.LastIndexOf('.');
-            if (lastDot < 0)
-                continue; // cannot parse
-
-            var typeName = fullMethod.Substring(0, lastDot);
-            var methodName = fullMethod.Substring(lastDot + 1);
 
             foreach (var entry in entries)
             {
@@ -264,11 +322,12 @@ private readonly ConcurrentDictionary<string, Regex> _patternCache = new();
 
                 switch (entry)
                 {
-                    case ExactEntry exact when string.Equals(exact.TypeName, typeName, StringComparison.Ordinal)
-                        && (exact.MethodName == null || string.Equals(exact.MethodName, methodName, StringComparison.Ordinal)):
+                    case ExactEntry exact when string.Equals(exact.TypeName, frame.TypeName, StringComparison.Ordinal)
+                        && (exact.MethodName == null || string.Equals(exact.MethodName, frame.MethodName, StringComparison.Ordinal)):
                         exact.Matched = true;
                         return true;
-                    case PatternEntry pattern when pattern.Regex.IsMatch(typeName):
+                    case PatternEntry pattern when pattern.Regex.IsMatch(frame.TypeName)
+                        || pattern.Regex.IsMatch(frame.TypeName + "." + frame.MethodName):
                         pattern.Matched = true;
                         return true;
                 }

@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using EfCoreNPlusOneGuard;
+using Microsoft.Extensions.Logging;
 using Xunit;
 
 namespace EfCoreNPlusOneGuard.Tests;
@@ -229,5 +231,182 @@ at System.Threading.Tasks.Task.<>c.b__100_0()";
 
         Assert.True(matched);
         Assert.Empty(wl.GetNeverMatchedEntries());
+    }
+
+    [Fact] public void IsWhitelisted_GenericMethodFrame_MatchesArityFreeTypeAndMethod()
+    {
+        var wl = new CallSiteWhitelist();
+        wl.Add("Ns.Type", "Method");
+        Assert.True(wl.IsWhitelisted("at Ns.Type`1.Method[T](T value) (at C:/file.cs:10)"));
+    }
+
+    [Fact] public void IsWhitelisted_GenericMethodWithDottedTypeArgument_MatchesMethod()
+    {
+        var wl = new CallSiteWhitelist();
+        wl.Add("Ns.Repo", "Load");
+        Assert.True(wl.IsWhitelisted("at Ns.Repo.Load[System.String](String key) (at C:/file.cs:10)"));
+    }
+
+    [Fact] public void IsWhitelisted_NestedTypeFrame_MatchesPlusSeparatedType()
+    {
+        var wl = new CallSiteWhitelist();
+        wl.Add("Ns.Outer+Inner", "Method");
+        Assert.True(wl.IsWhitelisted("at Ns.Outer+Inner.Method () (at C:/file.cs:10)"));
+    }
+
+    [Fact] public void IsWhitelisted_NestedTypeFrame_DoesNotMatchOuterType()
+    {
+        var wl = new CallSiteWhitelist();
+        wl.Add("Ns.Outer");
+        Assert.False(wl.IsWhitelisted("at Ns.Outer+Inner.Method () (at C:/file.cs:10)"));
+    }
+
+    [Fact] public void IsWhitelisted_AsyncStateMachineFrame_MatchesOwningMethod()
+    {
+        var wl = new CallSiteWhitelist();
+        wl.Add("Ns.Type", "LoadAsync");
+        Assert.True(wl.IsWhitelisted("at Ns.Type.<LoadAsync>d__5.MoveNext() (at C:/file.cs:10)"));
+    }
+
+    [Fact] public void IsWhitelisted_AsyncStateMachineInNestedType_MatchesOwningMethod()
+    {
+        var wl = new CallSiteWhitelist();
+        wl.Add("Ns.Type", "LoadAsync");
+        Assert.True(wl.IsWhitelisted("at Ns.Type+<LoadAsync>d__5.MoveNext() (at C:/file.cs:10)"));
+    }
+
+    [Fact] public void IsWhitelisted_AsyncStateMachineFrame_DoesNotMatchOtherMethod()
+    {
+        var wl = new CallSiteWhitelist();
+        wl.Add("Ns.Type", "SaveAsync");
+        Assert.False(wl.IsWhitelisted("at Ns.Type.<LoadAsync>d__5.MoveNext() (at C:/file.cs:10)"));
+    }
+
+    [Fact] public void IsWhitelisted_LambdaFrame_MatchesEnclosingType()
+    {
+        var wl = new CallSiteWhitelist();
+        wl.Add("Ns.Program");
+        Assert.True(wl.IsWhitelisted("at Ns.Program.<Main>b__0_0() (at C:/file.cs:10)"));
+    }
+
+    [Fact] public void IsWhitelisted_LambdaFrame_MatchesEnclosingMethod()
+    {
+        var wl = new CallSiteWhitelist();
+        wl.Add("Ns.Program", "Main");
+        Assert.True(wl.IsWhitelisted("at Ns.Program.<Main>b__0_0() (at C:/file.cs:10)"));
+    }
+
+    [Fact] public void IsWhitelisted_LocalizedAtPrefix_ReturnsFalse()
+    {
+        // Limitation: only the English "at " prefix is recognized; localized runtimes are not parsed.
+        var wl = new CallSiteWhitelist();
+        wl.Add("Ns.Type");
+        Assert.False(wl.IsWhitelisted("bei Ns.Type.GetData() (bei C:/file.cs:10)"));
+    }
+
+    [Fact] public void IsWhitelisted_ExpiryInThePast_ReturnsFalse()
+    {
+        var wl = new CallSiteWhitelist();
+        wl.Add("Ns.Type", "Method", DateTimeOffset.UtcNow.AddMinutes(-1));
+        Assert.False(wl.IsWhitelisted("at Ns.Type.Method () (at C:/file.cs:10)"));
+    }
+
+    [Fact] public void IsWhitelisted_ExpiryInTheFuture_ReturnsTrue()
+    {
+        var wl = new CallSiteWhitelist();
+        wl.Add("Ns.Type", "Method", DateTimeOffset.UtcNow.AddMinutes(10));
+        Assert.True(wl.IsWhitelisted("at Ns.Type.Method () (at C:/file.cs:10)"));
+    }
+
+    [Fact] public void GetExpiredEntries_OneTickBeforeExpiry_DoesNotReportEntry()
+    {
+        var expiry = new DateTimeOffset(2030, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        var wl = new CallSiteWhitelist();
+        wl.Add("Ns.Type", expiresAtUtc: expiry);
+        Assert.Empty(wl.GetExpiredEntries(expiry.AddTicks(-1)));
+    }
+
+    [Fact] public void GetExpiredEntries_ExactlyAtExpiry_ReportsEntry()
+    {
+        var expiry = new DateTimeOffset(2030, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        var wl = new CallSiteWhitelist();
+        wl.Add("Ns.Type", expiresAtUtc: expiry);
+        Assert.Single(wl.GetExpiredEntries(expiry));
+    }
+
+    [Fact] public void IsWhitelisted_ExpiredMatchingEntry_IsNotMarkedMatched()
+    {
+        var wl = new CallSiteWhitelist();
+        wl.Add("Ns.Type", "Method", DateTimeOffset.UtcNow.AddMinutes(-1));
+
+        Assert.False(wl.IsWhitelisted("at Ns.Type.Method () (at C:/file.cs:10)"));
+        Assert.Single(wl.GetNeverMatchedEntries());
+    }
+
+    [Fact] public void LogStaleEntries_MatchedEntry_IsNotReported()
+    {
+        var wl = new CallSiteWhitelist();
+        wl.Add("Ns.Matched", "Method");
+        wl.Add("Ns.Unmatched", "Method");
+        Assert.True(wl.IsWhitelisted("at Ns.Matched.Method () (at C:/file.cs:10)"));
+
+        var logger = new CapturingLogger();
+        var reported = wl.LogStaleEntries(logger);
+
+        Assert.Equal(1, reported);
+        Assert.Single(logger.Messages);
+        Assert.Contains("exact:Ns.Unmatched.Method", logger.Messages[0]);
+    }
+
+    [Fact] public void IsWhitelisted_PatternWithMethodWildcard_MatchesMethod()
+    {
+        var wl = new CallSiteWhitelist();
+        wl.AddPattern("Ns.Type.Load*");
+        Assert.True(wl.IsWhitelisted("at Ns.Type.LoadAsync () (at C:/file.cs:10)"));
+    }
+
+    [Fact] public void IsWhitelisted_PatternWithMethodWildcard_DoesNotMatchOtherMethod()
+    {
+        var wl = new CallSiteWhitelist();
+        wl.AddPattern("Ns.Type.Load*");
+        Assert.False(wl.IsWhitelisted("at Ns.Type.SaveAsync () (at C:/file.cs:10)"));
+    }
+
+    [Fact] public void IsWhitelisted_PatternWithMethodWildcard_MatchesAsyncStateMachineFrame()
+    {
+        var wl = new CallSiteWhitelist();
+        wl.AddPattern("Ns.Type.Load*");
+        Assert.True(wl.IsWhitelisted("at Ns.Type.<LoadAsync>d__5.MoveNext() (at C:/file.cs:10)"));
+    }
+
+    [Fact] public void IsWhitelisted_PatternTypeOnly_MatchesAnyMethod()
+    {
+        var wl = new CallSiteWhitelist();
+        wl.AddPattern("Ns.Type");
+        Assert.True(wl.IsWhitelisted("at Ns.Type.Anything () (at C:/file.cs:10)"));
+    }
+
+    /// <summary>
+    /// Minimal <see cref="ILogger"/> that records formatted messages so tests can assert on diagnostics output.
+    /// </summary>
+    private sealed class CapturingLogger : ILogger
+    {
+        public List<string> Messages { get; } = new();
+
+        public IDisposable BeginScope<TState>(TState state) where TState : notnull => NullScope.Instance;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
+            Messages.Add(formatter(state, exception));
+
+        private sealed class NullScope : IDisposable
+        {
+            public static readonly NullScope Instance = new();
+
+            public void Dispose()
+            {
+            }
+        }
     }
 }
