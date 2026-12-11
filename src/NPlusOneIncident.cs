@@ -56,6 +56,18 @@ public class NPlusOneIncident
 public string? CallSite { get; set; }
 
     /// <summary>
+    /// Gets or sets the UTC time of the earliest execution still inside the detection window.
+    /// <see langword="null"/> when the incident was not produced by <see cref="QueryTracker"/>.
+    /// </summary>
+    public DateTimeOffset? FirstSeenUtc { get; set; }
+
+    /// <summary>
+    /// Gets or sets the time between <see cref="FirstSeenUtc"/> and the execution that raised this incident.
+    /// <see langword="null"/> when the incident was not produced by <see cref="QueryTracker"/>.
+    /// </summary>
+    public TimeSpan? WindowElapsed { get; set; }
+
+    /// <summary>
     /// Returns a string representation of the incident containing its SQL, count, severity,
     /// stack trace and call site.
     /// </summary>

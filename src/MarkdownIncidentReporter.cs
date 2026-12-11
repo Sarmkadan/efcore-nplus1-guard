@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.IO;
 using System.Reflection;
 using System.Text;
@@ -53,11 +54,13 @@ public sealed class MarkdownIncidentReporter : FileBasedIncidentReporter
         sb.AppendLine();
 
         // Summary table
-        sb.AppendLine("| Fingerprint | Count | Severity |");
-        sb.AppendLine("|---|---|---|");
+        sb.AppendLine("| Fingerprint | Count | Severity | First Seen (UTC) | Window (ms) |");
+        sb.AppendLine("|---|---|---|---|---|");
         sb.AppendLine($"| {EscapePipe(GetPropertyValue(incident, "SqlQuery") ?? "N/A")} " +
-                      $"| {GetPropertyValue(incident, "Count") ?? "N/A"} " +
-                      $"| {GetPropertyValue(incident, "Severity") ?? "N/A"} |");
+                      $"| {incident.Count.ToString(CultureInfo.InvariantCulture)} " +
+                      $"| {GetPropertyValue(incident, "Severity") ?? "N/A"} " +
+                      $"| {incident.FirstSeenUtc?.ToString("O", CultureInfo.InvariantCulture) ?? "N/A"} " +
+                      $"| {incident.WindowElapsed?.TotalMilliseconds.ToString("F3", CultureInfo.InvariantCulture) ?? "N/A"} |");
         sb.AppendLine();
 
         // Details – raw SQL

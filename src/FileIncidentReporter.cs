@@ -43,7 +43,7 @@ public sealed class FileIncidentReporter : FileBasedIncidentReporter
     {
         var timestamp = DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss.fff", System.Globalization.CultureInfo.InvariantCulture);
         var fingerprint = incident.SqlQuery ?? string.Empty;
-        var count = incident.Count;
+        var count = incident.Count.ToString(System.Globalization.CultureInfo.InvariantCulture);
         var severity = incident.Severity.ToString();
         var stackTopFrame = incident.StackTrace?.Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? string.Empty;
         var callSite = incident.CallSite ?? string.Empty;

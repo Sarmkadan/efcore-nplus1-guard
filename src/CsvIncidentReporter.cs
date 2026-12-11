@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Threading;
 using Microsoft.Extensions.Logging;
@@ -43,12 +44,17 @@ public sealed class CsvIncidentReporter : FileBasedIncidentReporter
     protected override string FormatIncident(NPlusOneIncident incident)
     {
         var fingerprint = EscapeCsvField(incident.SqlQuery ?? string.Empty);
-        var count = incident.Count;
+        var count = incident.Count.ToString(CultureInfo.InvariantCulture);
         var severity = incident.Severity.ToString();
-        var durationMs = "0"; // Duration is not currently tracked in NPlusOneIncident
+        var durationMs = incident.WindowElapsed is { } elapsed
+            ? elapsed.TotalMilliseconds.ToString("F3", CultureInfo.InvariantCulture)
+            : string.Empty;
         var callSite = EscapeCsvField(incident.CallSite ?? string.Empty);
+        var firstSeenUtc = incident.FirstSeenUtc is { } firstSeen
+            ? firstSeen.ToString("O", CultureInfo.InvariantCulture)
+            : string.Empty;
 
-        return $"{fingerprint},{count},{severity},{durationMs},{callSite}";
+        return $"{fingerprint},{count},{severity},{durationMs},{callSite},{firstSeenUtc}";
     }
 
     /// <summary>
@@ -57,7 +63,7 @@ public sealed class CsvIncidentReporter : FileBasedIncidentReporter
     /// <returns>The header line.</returns>
     protected override IEnumerable<string> GetHeader()
     {
-        yield return "Fingerprint,Count,Severity,DurationMs,CallSite";
+        yield return "Fingerprint,Count,Severity,DurationMs,CallSite,FirstSeenUtc";
     }
 
     /// <summary>

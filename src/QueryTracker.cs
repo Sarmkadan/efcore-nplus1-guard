@@ -110,7 +110,9 @@ public sealed partial class QueryTracker
                 SqlQuery = fp.NormalizedSql,
                 Count = updatedTimestamps.Count,
                 Severity = severity,
-                StackTrace = Environment.StackTrace
+                StackTrace = Environment.StackTrace,
+                FirstSeenUtc = updatedTimestamps[0],
+                WindowElapsed = now - updatedTimestamps[0]
             };
 
             // Capture call site if enabled

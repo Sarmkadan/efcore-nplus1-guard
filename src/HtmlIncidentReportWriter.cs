@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -92,17 +93,17 @@ public class HtmlIncidentReportWriter
 	private static void AppendSummary(StringBuilder sb, IReadOnlyList<NPlusOneIncident> incidents)
 	{
 		sb.Append(" <div class=\"summary\">\n <h2>Summary</h2>\n <p><strong>Total incidents:</strong> ");
-		sb.Append(incidents.Count);
+		sb.Append(incidents.Count.ToString(CultureInfo.InvariantCulture));
 		sb.Append("</p>\n");
 
 		if (incidents.Count > 0)
 		{
 			sb.Append(" <p><span class=\"count-badge count-high\">");
-			sb.Append(incidents.Count(i => i.Severity == NPlusOneSeverity.High));
+			sb.Append(incidents.Count(i => i.Severity == NPlusOneSeverity.High).ToString(CultureInfo.InvariantCulture));
 			sb.Append(" High</span> <span class=\"count-badge count-medium\">");
-			sb.Append(incidents.Count(i => i.Severity == NPlusOneSeverity.Medium));
+			sb.Append(incidents.Count(i => i.Severity == NPlusOneSeverity.Medium).ToString(CultureInfo.InvariantCulture));
 			sb.Append(" Medium</span> <span class=\"count-badge count-low\">");
-			sb.Append(incidents.Count(i => i.Severity == NPlusOneSeverity.Low));
+			sb.Append(incidents.Count(i => i.Severity == NPlusOneSeverity.Low).ToString(CultureInfo.InvariantCulture));
 			sb.Append(" Low</span></p>\n");
 		}
 
@@ -121,16 +122,21 @@ public class HtmlIncidentReportWriter
 		sb.Append(" <th onclick=\"sortTable(0)\" data-sort-dir=\"none\">Count <span class=\"sort-indicator\">↕</span></th>\n");
 		sb.Append(" <th>Severity</th>\n <th>Occurrences</th>\n <th>Stack Trace</th>\n </tr>\n </thead>\n <tbody>\n");
 
+		var maxCount = incidents.Max(i => i.Count);
 		foreach (var incident in incidents)
 		{
-			AppendIncidentRow(sb, incident);
+			AppendIncidentRow(sb, incident, maxCount);
 		}
 
 		sb.Append(" </tbody>\n </table>\n");
 	}
 
-	private void AppendIncidentRow(StringBuilder sb, NPlusOneIncident incident)
+	private void AppendIncidentRow(StringBuilder sb, NPlusOneIncident incident, int maxCount)
 	{
+		var countText = incident.Count.ToString(CultureInfo.InvariantCulture);
+		// Bar length is this incident's share of the largest count in the report.
+		var barPercent = maxCount > 0 ? incident.Count * 100.0 / maxCount : 0.0;
+
 		var severityClass = incident.Severity switch
 		{
 			NPlusOneSeverity.High => "severity-high",
@@ -144,15 +150,15 @@ public class HtmlIncidentReportWriter
 		sb.Append("\">\n <td>");
 		sb.Append(_htmlEncoder.Encode(incident.SqlQuery ?? "Unknown query"));
 		sb.Append("</td>\n <td data-count=\"");
-		sb.Append(incident.Count);
+		sb.Append(countText);
 		sb.Append("\">");
-		sb.Append(incident.Count);
+		sb.Append(countText);
 		sb.Append("</td>\n <td>");
 		sb.Append(_htmlEncoder.Encode(incident.Severity.ToString()));
 		sb.Append("</td>\n <td><div class=\"occurrence-bar-container\"><div class=\"occurrence-bar\" style=\"width:");
-		sb.Append(incident.Count * 2);
-		sb.Append("px\"></div><span class=\"occurrence-value\">");
-		sb.Append(incident.Count);
+		sb.Append(barPercent.ToString("F1", CultureInfo.InvariantCulture));
+		sb.Append("%\"></div><span class=\"occurrence-value\">");
+		sb.Append(countText);
 		sb.Append("</span></div></td>\n <td>");
 		AppendCallSite(sb, incident.StackTrace);
 		sb.Append("</td>\n </tr>\n");
@@ -174,7 +180,7 @@ public class HtmlIncidentReportWriter
 	private static void AppendFooter(StringBuilder sb)
 	{
 		sb.Append(" </div>\n <div class=\"timestamp\">\n Generated at: ");
-		sb.Append(DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss UTC"));
+		sb.Append(DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss UTC", CultureInfo.InvariantCulture));
 		sb.Append("\n </div>\n</body>\n</html>");
 	}
 

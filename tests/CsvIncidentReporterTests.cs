@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Threading.Tasks;
 using Xunit;
@@ -183,8 +184,52 @@ public class CsvIncidentReporterTests : IDisposable
 
         Assert.True(File.Exists(_tempFilePath));
         var content = File.ReadAllText(_tempFilePath);
-        // Empty fingerprint and call site, then count, severity and duration "0".
-        Assert.Contains(",1,Low,0,", content);
+        // Empty fingerprint, duration, call site and first-seen fields, between count and severity.
+        Assert.Contains(",1,Low,,,", content);
+    }
+
+    [Fact]
+    public async Task Report_WithWindowElapsed_WritesNonZeroDurationMs()
+    {
+        var incident = new NPlusOneIncident
+        {
+            SqlQuery = "SELECT * FROM Users WHERE Id = @p0",
+            Count = 3,
+            Severity = NPlusOneSeverity.High,
+            CallSite = "UserRepository.GetUsers",
+            WindowElapsed = TimeSpan.FromMilliseconds(250)
+        };
+
+        await _reporter.ReportAsync(incident);
+
+        var fields = ReadSingleRowFields();
+        Assert.Equal("250.000", fields[3]);
+        Assert.True(double.Parse(fields[3], CultureInfo.InvariantCulture) > 0);
+    }
+
+    [Fact]
+    public async Task Report_WithNullWindowElapsed_WritesEmptyDurationField()
+    {
+        var incident = new NPlusOneIncident
+        {
+            SqlQuery = "SELECT * FROM Users WHERE Id = @p0",
+            Count = 3,
+            Severity = NPlusOneSeverity.High,
+            CallSite = "UserRepository.GetUsers",
+            WindowElapsed = null
+        };
+
+        await _reporter.ReportAsync(incident);
+
+        var fields = ReadSingleRowFields();
+        Assert.Equal(string.Empty, fields[3]);
+    }
+
+    private string[] ReadSingleRowFields()
+    {
+        var lines = File.ReadAllLines(_tempFilePath);
+        Assert.Single(lines);
+        return lines[0].Split(',');
     }
 
     [Fact]

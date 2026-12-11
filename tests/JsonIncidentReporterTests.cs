@@ -88,6 +88,43 @@ public sealed class JsonIncidentReporterTests : IDisposable
     }
 
     [Fact]
+    public async System.Threading.Tasks.Task Report_WithWindowElapsed_WritesNonZeroDuration()
+    {
+        // Arrange
+        var incident = CreateSampleIncident();
+        incident.WindowElapsed = TimeSpan.FromMilliseconds(250);
+
+        // Act
+        await _reporter.ReportAsync(incident);
+        _reporter.Dispose();
+
+        // Assert
+        string[] lines = File.ReadAllLines(_tempFilePath);
+        Assert.Single(lines);
+        var parsed = JsonSerializer.Deserialize<NPlusOneIncident>(lines[0]);
+        Assert.NotNull(parsed);
+        Assert.Equal(TimeSpan.FromMilliseconds(250), parsed!.WindowElapsed);
+        Assert.True(parsed.WindowElapsed > TimeSpan.Zero);
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task Report_WithNullWindowElapsed_WritesNullDuration()
+    {
+        // Arrange
+        var incident = CreateSampleIncident();
+        incident.WindowElapsed = null;
+
+        // Act
+        await _reporter.ReportAsync(incident);
+        _reporter.Dispose();
+
+        // Assert
+        string[] lines = File.ReadAllLines(_tempFilePath);
+        Assert.Single(lines);
+        Assert.Contains("\"WindowElapsed\":null", lines[0]);
+    }
+
+    [Fact]
     public void Constructor_AllowsNullOptionsAndLogger()
     {
         // The constructor should accept null for optional parameters without throwing.
