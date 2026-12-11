@@ -31,6 +31,11 @@ public class DuplicateQueryDetector
     private readonly Dictionary<(string sql, string? parameters), int> _queryCounts = new();
 
     /// <summary>
+    /// Guards <see cref="_queryCounts"/>. Recording can run concurrently across DbContexts, so every access takes this lock.
+    /// </summary>
+    private readonly object _sync = new();
+
+    /// <summary>
     /// Gets the threshold value.
     /// </summary>
     /// <returns>The threshold value.</returns>
@@ -47,11 +52,22 @@ public class DuplicateQueryDetector
     /// <exception cref="ArgumentException">Thrown when <paramref name="sql"/> is null, empty, or whitespace.</exception>
     public void Record(string sql, string? parameters)
     {
+        Increment(sql, parameters);
+    }
+
+    /// <summary>
+    /// Increments the execution count for a query under the lock and returns the count produced by this increment.
+    /// </summary>
+    private int Increment(string sql, string? parameters)
+    {
         ArgumentException.ThrowIfNullOrWhiteSpace(sql);
 
-        // Single hash lookup: returns a reference to the existing slot or to a newly added zeroed slot.
-        ref int count = ref CollectionsMarshal.GetValueRefOrAddDefault(_queryCounts, (sql, parameters), out _);
-        count++;
+        lock (_sync)
+        {
+            // Single hash lookup: returns a reference to the existing slot or to a newly added zeroed slot.
+            ref int count = ref CollectionsMarshal.GetValueRefOrAddDefault(_queryCounts, (sql, parameters), out _);
+            return ++count;
+        }
     }
 
     /// <summary>
@@ -86,9 +102,9 @@ public class DuplicateQueryDetector
     public ValueTask<DuplicateQueryGroup?> AnalyzeAsync(string sql, string? parameters, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        Record(sql, parameters);
+        var count = Increment(sql, parameters);
 
-        if (_queryCounts.TryGetValue((sql, parameters), out var count) && count >= _threshold)
+        if (count >= _threshold)
         {
             return ValueTask.FromResult<DuplicateQueryGroup?>(new DuplicateQueryGroup
             {
@@ -120,16 +136,19 @@ public class DuplicateQueryDetector
     public IReadOnlyList<DuplicateQueryGroup> GetDuplicates()
     {
         var result = new List<DuplicateQueryGroup>();
-        foreach (var kvp in _queryCounts)
+        lock (_sync)
         {
-            if (kvp.Value >= _threshold)
+            foreach (var kvp in _queryCounts)
             {
-                result.Add(new DuplicateQueryGroup
+                if (kvp.Value >= _threshold)
                 {
-                    Sql = kvp.Key.sql,
-                    Parameters = kvp.Key.parameters,
-                    Count = kvp.Value
-                });
+                    result.Add(new DuplicateQueryGroup
+                    {
+                        Sql = kvp.Key.sql,
+                        Parameters = kvp.Key.parameters,
+                        Count = kvp.Value
+                    });
+                }
             }
         }
         return result;
@@ -140,7 +159,10 @@ public class DuplicateQueryDetector
     /// </summary>
     public void Clear()
     {
-        _queryCounts.Clear();
+        lock (_sync)
+        {
+            _queryCounts.Clear();
+        }
     }
 
     /// <summary>

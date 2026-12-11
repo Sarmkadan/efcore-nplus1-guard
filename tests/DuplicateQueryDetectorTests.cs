@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Concurrent;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Xunit;
@@ -361,5 +363,70 @@ public class DuplicateQueryDetectorTests
         cts.Cancel();
 
         await Assert.ThrowsAsync<OperationCanceledException>(() => detector.GetDuplicatesAsync(cts.Token));
+    }
+
+    [Fact]
+    public async Task AnalyzeAsync_WithCanceledToken_ThrowsAndDoesNotRecord()
+    {
+        var detector = new DuplicateQueryDetector(threshold: 1);
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() => detector.AnalyzeAsync("SELECT 1", null, cts.Token).AsTask());
+
+        Assert.Empty(await detector.GetDuplicatesAsync());
+    }
+
+    [Fact]
+    public void Record_ConcurrentWithDistinctKeys_CountsEveryRecord()
+    {
+        const int totalRecords = 10_000;
+        const int distinctKeys = 50;
+        var detector = new DuplicateQueryDetector(threshold: 1);
+
+        Parallel.For(0, totalRecords, i => detector.Record($"SELECT {i % distinctKeys}", null));
+
+        var duplicates = detector.GetDuplicates();
+        Assert.Equal(distinctKeys, duplicates.Count);
+        Assert.All(duplicates, group => Assert.Equal(totalRecords / distinctKeys, group.Count));
+        Assert.Equal(totalRecords, duplicates.Sum(group => group.Count));
+    }
+
+    [Fact]
+    public async Task GetDuplicates_CalledConcurrentlyWithRecord_DoesNotThrow()
+    {
+        const int totalRecords = 10_000;
+        var detector = new DuplicateQueryDetector(threshold: 1);
+        using var writesDone = new ManualResetEventSlim(false);
+
+        var reader = Task.Run(() =>
+        {
+            while (!writesDone.IsSet)
+            {
+                detector.GetDuplicates();
+            }
+        });
+
+        Parallel.For(0, totalRecords, i => detector.Record($"SELECT {i % 50}", null));
+        writesDone.Set();
+
+        await reader;
+        Assert.Equal(totalRecords, detector.GetDuplicates().Sum(group => group.Count));
+    }
+
+    [Fact]
+    public void AnalyzeAsync_ConcurrentSameKey_ReturnsEachIncrementExactlyOnce()
+    {
+        const int calls = 1_000;
+        var detector = new DuplicateQueryDetector(threshold: 1);
+        var counts = new ConcurrentBag<int>();
+
+        Parallel.For(0, calls, _ =>
+        {
+            var group = detector.AnalyzeAsync("SELECT 1", "p=1").GetAwaiter().GetResult();
+            counts.Add(group!.Count);
+        });
+
+        Assert.Equal(Enumerable.Range(1, calls), counts.OrderBy(c => c));
     }
 }
