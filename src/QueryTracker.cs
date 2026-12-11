@@ -12,7 +12,7 @@ namespace EfCoreNPlusOneGuard;
 /// </summary>
 public sealed partial class QueryTracker
 {
-    private readonly ConcurrentDictionary<QueryFingerprint, ImmutableList<DateTimeOffset>> _queryTimestamps = new();
+    private readonly ConcurrentDictionary<TrackingKey, ImmutableList<DateTimeOffset>> _queryTimestamps = new();
     private readonly TimeSpan _detectionWindow;
     private readonly int _threshold;
     private readonly NPlusOneGuardOptions _options;
@@ -47,12 +47,21 @@ public sealed partial class QueryTracker
     {
         var now = DateTimeOffset.UtcNow;
 
+        // Counts are kept per active NPlusOneGuardScope; without one the scope part of the key is null (global).
+        var scope = NPlusOneGuardScope.Current;
+        if (scope is not null && !scope.TryAttach(this))
+        {
+            return null;
+        }
+
+        var key = new TrackingKey(scope, fp);
+
         // Очистка устаревших записей за пределами DetectionWindow
         CleanupOldRecords(now);
 
         // Добавление текущего timestamp
         var updatedTimestamps = _queryTimestamps.AddOrUpdate(
-            fp,
+            key,
             _ => ImmutableList.Create(now),
             (_, existing) => existing.Add(now)
         );
@@ -220,6 +229,21 @@ public sealed partial class QueryTracker
     }
 
     /// <summary>
+    /// Removes every count recorded under <paramref name="scope"/>. Called when the scope is disposed.
+    /// </summary>
+    /// <param name="scope">The scope whose counts are discarded.</param>
+    internal void DropScope(NPlusOneGuardScope.ScopeToken scope)
+    {
+        foreach (var key in _queryTimestamps.Keys)
+        {
+            if (ReferenceEquals(key.Scope, scope))
+            {
+                _queryTimestamps.TryRemove(key, out _);
+            }
+        }
+    }
+
+    /// <summary>
     /// Checks if a query should be ignored based on TagWith("nplus1:ignore") comments.
     /// EF Core's TagWith method adds SQL comments like: -- nplus1:ignore or /* nplus1:ignore */
     /// </summary>
@@ -239,6 +263,8 @@ public sealed partial class QueryTracker
 
         return SingleLineIgnoreRegex().IsMatch(withoutStrings) || BlockIgnoreRegex().IsMatch(withoutStrings);
     }
+
+    private readonly record struct TrackingKey(NPlusOneGuardScope.ScopeToken? Scope, QueryFingerprint Fingerprint);
 
     [GeneratedRegex("'[^']*'")]
     private static partial Regex StringLiteralRegex();

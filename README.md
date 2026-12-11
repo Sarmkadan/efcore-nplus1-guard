@@ -442,6 +442,26 @@ if (duplicates.Count > 0)
 detector.Clear();
 ```
 
+## Per-request scoping in ASP.NET Core
+
+By default the interceptor counts identical queries across the whole process, so ten concurrent requests that
+each load one order by id can look like one N+1. `NPlusOneGuardScope.Begin()` opts a unit of work into its own
+counts: while the returned scope is active, repeats are counted only within that scope, and disposing it discards
+them. Outside any scope, counting stays global.
+
+A middleware that opens a scope per request:
+
+```csharp
+app.Use(async (context, next) =>
+{
+    using var _ = NPlusOneGuardScope.Begin("http-request");
+    await next(context);
+});
+```
+
+Register it before the endpoints that use the `DbContext`, and keep `UseNPlusOneGuard` on the context as usual.
+Scopes follow the async flow, so queries issued by tasks started inside the request are counted in that request.
+
 ## License
 
 Released under the [MIT License](LICENSE).
